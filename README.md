@@ -44,7 +44,7 @@ To upgrade, run `aswap upgrade`. It calls `uv tool upgrade` or `pipx upgrade`, d
 
 ### One Claude Desktop window per account
 
-Claude Desktop holds one login at a time. `cswap desktop 2` opens account 2 in its own window with its own login, and `cswap desktop --all` opens every account. The Code tab in each window shows the same local sessions (not on Windows). The approach follows [guise](https://github.com/siddhjagani/guise).
+Claude Desktop holds one login at a time. `cswap desktop 2` opens account 2 in its own window with its own login, and `cswap desktop --all` opens every account. The Code tab in each window shows the same local sessions. The approach follows [guise](https://github.com/siddhjagani/guise).
 
 <img src="docs/images/cswap-desktop.png" alt="cswap desktop --all opening one Claude Desktop window per account, then cswap desktop listing both as open" width="820">
 

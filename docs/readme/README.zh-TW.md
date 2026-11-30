@@ -44,7 +44,7 @@ aswap unlink  # 移除該啟動器
 
 ### 每個帳號一個 Claude Desktop 視窗
 
-Claude Desktop 同一時間只能登入一個帳號。`cswap desktop 2` 會在獨立視窗中開啟帳號 2，並保留各自的登入狀態；`cswap desktop --all` 會開啟所有帳號。每個視窗的 Code 分頁都顯示相同的本機工作階段 (Windows 除外)。實作思路參考了 [guise](https://github.com/siddhjagani/guise)。
+Claude Desktop 同一時間只能登入一個帳號。`cswap desktop 2` 會在獨立視窗中開啟帳號 2，並保留各自的登入狀態；`cswap desktop --all` 會開啟所有帳號。每個視窗的 Code 分頁都顯示相同的本機工作階段。實作思路參考了 [guise](https://github.com/siddhjagani/guise)。
 
 <img src="../images/cswap-desktop.png" alt="cswap desktop --all opening one Claude Desktop window per account, then cswap desktop listing both as open" width="820">
 
