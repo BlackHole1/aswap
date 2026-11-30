@@ -1,0 +1,232 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ertem Biyik <ertembiyik@gmail.com>
+Date: Mon, 30 Nov 2026 19:22:51 +0800
+Subject: feat: open each account's Claude Desktop window from the menu bar
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/docs/menubar.md b/docs/menubar.md
+index d8cffa78e4eca6dc289c0e3876d124ea7af52a7f..47c78bad7fc9ecb73188344df5d50d81bcd2e8a5 100644
+--- a/docs/menubar.md
++++ b/docs/menubar.md
+@@ -17,6 +17,10 @@ cswap menubar --foreground          # run attached to this terminal, for debuggi
+ 
+ Enable *Settings → Auto-switch accounts* to run the same engine as [`cswap auto`](../README.md#automatic-switching) in the background; it shares the `autoswitch.*` settings, so the menu bar and CLI stay in sync. Off until you turn it on: `cswap menubar --auto-switch` turns it on from the terminal (`--no-auto-switch` off), and both that command and `--service-status` say which it is. The menu's first row says whether auto-switch is running, off, or stopped (click it to restart) and when usage was last refreshed; the title carries a ⚠ while a stopped engine waits for that click.
+ 
++## Claude Desktop
++
++The *Claude Desktop* submenu lists every account's [Desktop window](../README.md) with a check mark on the open ones. Clicking an account opens its window, as `cswap desktop N` does, or brings that account's own window forward when it is already open. *Open all* opens every account; *Close all*, after a confirmation, closes them. Open/closed state refreshes with usage.
++
+ ## The wrapper app
+ 
+ `cswap menubar` runs from a small wrapper app, `/Applications/claude-swap Menubar.app`, that it builds (and refreshes after upgrades) on every start. The wrapper gives it the bundle identifier `com.claude-swap.menubar`, which menu bar managers (Dimble, Ice, Bartender, SaneBar) need to list, hide and order the icon. If `/Applications` is not writable the bundle lands in the data directory with a one-line warning; there, the first time a manager hides anything the icon goes down with it. Set `CLAUDE_SWAP_NO_BUNDLE=1` to run in the plain interpreter instead.
+diff --git a/src/claude_swap/desktop.py b/src/claude_swap/desktop.py
+index 1b7add78bba827d8572fcb7217a4b877f76b81a6..d505477e85af28a63bc20bcd35637259c2caaa40 100644
+--- a/src/claude_swap/desktop.py
++++ b/src/claude_swap/desktop.py
+@@ -400,6 +400,12 @@ def main_pids(pids: list[int], platform: Platform | None = None) -> list[int]:
+     return found
+ 
+ 
++def window_pid(data_dir: Path, platform: Platform | None = None) -> int | None:
++    """The process that owns the window bound to ``data_dir``, if one runs."""
++    found = main_pids(running_pids(data_dir, platform), platform)
++    return found[0] if found else None
++
++
+ def _signal(pids: list[int], *, force: bool, platform: Platform) -> None:
+     for pid in pids:
+         try:
+diff --git a/src/claude_swap/menubar.py b/src/claude_swap/menubar.py
+index 74993a9f7ada7a525f795f701230a0ac3b925355..d4bc25c48017661c17f7ec93504f283602f00903 100644
+--- a/src/claude_swap/menubar.py
++++ b/src/claude_swap/menubar.py
+@@ -15,6 +15,8 @@ unit-tested in CI; ``rumps`` is imported lazily inside the app glue.
+ 
+ from __future__ import annotations
+ 
++import contextlib
++import io
+ import json
+ import logging
+ import os
+@@ -443,6 +445,14 @@ def format_account_label(
+     return f"{row} · {note}" if note else row
+ 
+ 
++_ANSI = re.compile(r"\x1b\[[0-9;]*m")
++
++
++def account_name(num: str, email: str, alias: str) -> str:
++    """One account as a submenu row names it: slot, alias, email."""
++    return f"{num}  {alias}  ({email})" if alias else f"{num}  {email}"
++
++
+ def _local_part(email: str, limit: int = 12) -> str:
+     """Email text before '@', truncated with a trailing '*' marker."""
+     local = email.split("@", 1)[0]
+@@ -771,6 +781,7 @@ def run(switcher) -> int:
+     )
+ 
+     from claude_swap.autoswitch import AutoSwitchEngine
++    from claude_swap.desktop import DesktopManager, window_pid
+     from claude_swap.settings import load_settings, set_setting
+     from claude_swap.snapshot_source import SnapshotSource
+ 
+@@ -788,6 +799,8 @@ def run(switcher) -> int:
+             # of a full pass per tick — which kept every token at its per-account
+             # rate-limit edge. Reused across refreshes to hold its pacing state.
+             self._snapshot_source = SnapshotSource(switcher)
++            self._desktop = DesktopManager(switcher)
++            self.desktop_profiles: list = []
+             self.snapshot = dict(EMPTY_SNAPSHOT)
+             self._dirty = False
+             self._snapshot_at = 0.0
+@@ -843,6 +856,10 @@ def run(switcher) -> int:
+                     self.switcher._logger.debug("menubar snapshot failed", exc_info=True)
+                     return
+                 self._log_usage(snap)
++                try:
++                    self.desktop_profiles = self._desktop.profiles()
++                except Exception:
++                    self.switcher._logger.debug("menubar desktop scan failed", exc_info=True)
+                 self.snapshot = snap
+                 self._snapshot_at = time.time()
+                 self._dirty = True  # picked up by on_sync_tick on the main thread
+@@ -1100,6 +1117,8 @@ def run(switcher) -> int:
+                 rumps.MenuItem("Switch to best", callback=self._switch("best")),
+                 rumps.MenuItem("Next available", callback=self._switch("next-available")),
+                 None,
++                self._desktop_menu(rumps),
++                None,
+                 self._add_menu(rumps),
+                 self._disable_menu(rumps),
+                 self._remove_menu(rumps),
+@@ -1127,8 +1146,9 @@ def run(switcher) -> int:
+                 num, email, _is_active, _display, _last_good, alias, _disabled, _fetched_at,
+                 _login_expires_at, _quarantined,
+             ) in accounts:
+-                label = f"{num}  {alias}  ({email})" if alias else f"{num}  {email}"
+-                menu.add(rumps.MenuItem(label, callback=self._make_remove(num)))
++                menu.add(rumps.MenuItem(
++                    account_name(num, email, alias), callback=self._make_remove(num)
++                ))
+             return menu
+ 
+         def _disable_menu(self, rumps):
+@@ -1150,6 +1170,64 @@ def run(switcher) -> int:
+                 menu.add(item)
+             return menu
+ 
++        def _desktop_menu(self, rumps):
++            menu = rumps.MenuItem("Claude Desktop")
++            profiles = self.desktop_profiles
++            if not profiles:
++                menu.add(rumps.MenuItem("No managed accounts", callback=None))
++                return menu
++            for p in profiles:
++                item = rumps.MenuItem(
++                    account_name(p.number, p.email, p.alias),
++                    callback=self._make_open_desktop([p.number], data_dir=p.data_dir),
++                )
++                item.state = 1 if p.running else 0
++                _set_tooltip(item, "Bring its window forward" if p.running else "Open its window")
++                menu.add(item)
++            menu.add(None)
++            menu.add(rumps.MenuItem("Open all", callback=self._make_open_desktop([], every=True)))
++            if any(p.running for p in profiles):
++                menu.add(rumps.MenuItem("Close all", callback=self.on_close_desktops))
++            return menu
++
++        def _bring_forward(self, data_dir) -> bool:
++            """Activate the instance bound to ``data_dir``; ``open -a`` would
++            pick any of the running ones."""
++            pid = window_pid(data_dir, self._desktop.platform)
++            target = pid and AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
++            if not target:
++                return False
++            ns_app = AppKit.NSApplication.sharedApplication()
++            if hasattr(ns_app, "yieldActivationToApplication_"):
++                # macOS 14+ only lets an app take focus that the active app yields to.
++                ns_app.yieldActivationToApplication_(target)
++            return bool(target.activateWithOptions_(AppKit.NSApplicationActivateAllWindows))
++
++        def _make_open_desktop(self, nums, every=False, data_dir=None):
++            def cb(_sender):
++                if data_dir is not None and self._bring_forward(data_dir):
++                    return
++                # open() reports per-account failures on stderr and keeps going.
++                errors = io.StringIO()
++                with contextlib.redirect_stderr(errors):
++                    ok = self._guard(lambda: self._desktop.open(nums, every))
++                detail = _ANSI.sub("", errors.getvalue()).strip()
++                if ok and detail:
++                    rumps.alert(title="Claude Desktop", message=detail)
++                self.refresh_async()
++            return cb
++
++        def on_close_desktops(self, _sender):
++            if rumps.alert(
++                title="Close Claude Desktop",
++                message="Close every account's Claude Desktop window?",
++                ok="Close all",
++                cancel="Cancel",
++            ) != 1:
++                return
++            if self._guard(lambda: self._desktop.quit([], all_accounts=True)):
++                self.refresh_async()
++
+         def _history_menu(self, rumps):
+             menu = rumps.MenuItem("Switch history")
+             try:
+diff --git a/tests/test_desktop.py b/tests/test_desktop.py
+index c21eba2d94966cba126e3cb47b2fe8c923b2fc5b..04c5c356b46d4282ce0baebcc01053041d54d8d7 100644
+--- a/tests/test_desktop.py
++++ b/tests/test_desktop.py
+@@ -247,6 +247,18 @@ class TestRunningPids:
+         assert sorted(found) == sorted(p.pid for p in procs[:2])
+ 
+ 
++class TestWindowPid:
++    def test_the_window_owner_among_the_profiles_processes(self, tmp_path):
++        ps = "  10 /x/Claude --user-data-dir=/p\n  11 /x/Helper --type=renderer --user-data-dir=/p\n"
++        with patch.object(desktop, "running_pids", return_value=[11, 10]), \
++             patch.object(desktop.subprocess, "run", return_value=MagicMock(stdout=ps)):
++            assert desktop.window_pid(tmp_path, Platform.MACOS) == 10
++
++    def test_none_when_the_profile_is_closed(self, tmp_path):
++        with patch.object(desktop, "running_pids", return_value=[]):
++            assert desktop.window_pid(tmp_path, Platform.MACOS) is None
++
++
+ class TestQuit:
+     def test_term_goes_to_the_browser_process_only(self, tmp_path):
+         """Helpers carry ``--type=``; the one that does not owns the window."""
+diff --git a/tests/test_menubar.py b/tests/test_menubar.py
+index 12004354c73966f5d37c8b9c9c951f3687b05b05..e1c8ccac6255a690f3a19b5d24e507e0e5f0a6f7 100644
+--- a/tests/test_menubar.py
++++ b/tests/test_menubar.py
+@@ -967,3 +967,8 @@ def test_format_title_attention_prefix():
+     assert menubar.format_title(None, None, settings, attention=True) == "⚠ ⇄"
+     assert menubar.format_title("loc@papaya.asia", _USAGE, settings, attention=True).startswith("⚠ ⇄ ")
+     assert not menubar.format_title("loc@papaya.asia", _USAGE, settings).startswith("⚠")
++
++
++def test_account_name_shows_the_alias_when_there_is_one():
++    assert menubar.account_name("2", "a@b.c", "") == "2  a@b.c"
++    assert menubar.account_name("2", "a@b.c", "work") == "2  work  (a@b.c)"
+diff --git a/uv.lock b/uv.lock
+index 21c988a303a6e53e766596075c2fe9cb0765e370..d3875c70008c95503054877638f7d9dfd6011947 100644
+--- a/uv.lock
++++ b/uv.lock
+@@ -2,6 +2,10 @@ version = 1
+ revision = 5
+ requires-python = ">=3.12"
+ 
++[options]
++exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for backwards compatibility when using relative exclude-newer values.
++exclude-newer-span = "P7D"
++
+ [[package]]
+ name = "claude-swap"
+ version = "1.2.0"
