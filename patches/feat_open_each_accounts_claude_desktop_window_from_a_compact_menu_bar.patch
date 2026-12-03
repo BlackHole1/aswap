@@ -82,10 +82,18 @@ index e8acefde6583a9fd18d60ec03a375903a563df4d..3631df2a34652fceb0103875eacf86ee
    %(prog)s desktop                    which accounts have a window open
    %(prog)s chrome <num|email ...>     open Chrome as an account, own profile + extension
 diff --git a/src/claude_swap/desktop.py b/src/claude_swap/desktop.py
-index 1b7add78bba827d8572fcb7217a4b877f76b81a6..c4887320c3b184f191078a14270d6e747934ed53 100644
+index 1b7add78bba827d8572fcb7217a4b877f76b81a6..9e46d8e97042d45535af4689fffe1c45458bea23 100644
 --- a/src/claude_swap/desktop.py
 +++ b/src/claude_swap/desktop.py
-@@ -400,6 +400,12 @@ def main_pids(pids: list[int], platform: Platform | None = None) -> list[int]:
+@@ -46,6 +46,7 @@ import subprocess
+ import sys
+ import time
+ import uuid
++from collections.abc import Callable
+ from dataclasses import dataclass
+ from pathlib import Path
+ from typing import TYPE_CHECKING
+@@ -400,6 +401,12 @@ def main_pids(pids: list[int], platform: Platform | None = None) -> list[int]:
      return found
  
  
@@ -98,36 +106,106 @@ index 1b7add78bba827d8572fcb7217a4b877f76b81a6..c4887320c3b184f191078a14270d6e74
  def _signal(pids: list[int], *, force: bool, platform: Platform) -> None:
      for pid in pids:
          try:
-@@ -633,6 +639,15 @@ class DesktopManager:
+@@ -519,7 +526,9 @@ class DesktopManager:
+             ))
+         return rows
+ 
+-    def _targets(self, identifiers: list[str], all_accounts: bool) -> list[tuple[str, str] | None]:
++    def _targets(
++        self, identifiers: list[str], all_accounts: bool, report: Callable[[str], None] = error
++    ) -> list[tuple[str, str] | None]:
+         """(number, email) per requested account; unknown ones are reported
+         and skipped so the rest still open."""
+         if all_accounts:
+@@ -529,7 +538,7 @@ class DesktopManager:
+             try:
+                 number, email, _ = self.switcher.resolve_account(ident)
+             except AccountNotFoundError:
+-                error(f"  {ident}: account not found")
++                report(f"  {ident}: account not found")
+                 targets.append(None)
+                 continue
+             targets.append((number, email))
+@@ -565,12 +574,16 @@ class DesktopManager:
+ 
+     # -- commands ----------------------------------------------------------
+ 
+-    def open(self, identifiers: list[str], all_accounts: bool = False) -> int:
++    def open(
++        self, identifiers: list[str], all_accounts: bool = False,
++        report: Callable[[str], None] = error,
++    ) -> int:
+         """Open (or bring forward) the windows of the given accounts.
+ 
+-        Returns 1 when any requested account could not be opened.
++        Returns 1 when any requested account could not be opened; each
++        failure goes to ``report``.
+         """
+-        targets = self._targets(identifiers, all_accounts)
++        targets = self._targets(identifiers, all_accounts, report)
+         if not targets:
+             print(muted("No accounts stored yet; add one with 'cswap add'."))
+             return 0
+@@ -592,7 +605,7 @@ class DesktopManager:
+             try:
+                 launch(app, data_dir, self.platform)
+             except SessionError as exc:
+-                error(f"  {label}: {exc}")
++                report(f"  {label}: {exc}")
+                 failed = True
+                 continue
+             if first_time:
+@@ -605,13 +618,16 @@ class DesktopManager:
+             self.warn_if_stock_login(number)
+         return 1 if failed else 0
+ 
+-    def quit(self, identifiers: list[str], all_accounts: bool = False) -> int:
++    def quit(
++        self, identifiers: list[str], all_accounts: bool = False,
++        report: Callable[[str], None] = error,
++    ) -> int:
+         """Close the given accounts' windows. Returns 1 for an unknown account.
+ 
+         ``--all`` also sweeps ``desktop/`` itself, so a profile whose account
+         slot is gone (the one ``purge`` reports) is closed too.
+         """
+-        targets = self._targets(identifiers, all_accounts)
++        targets = self._targets(identifiers, all_accounts, report)
+         failed = any(t is None for t in targets)
+         seen: set[str] = set()
+         for target in targets:
+@@ -633,6 +649,18 @@ class DesktopManager:
                      print(f"  {name} {accent('closed')} {dimmed('(no account slot)')}")
          return 1 if failed else 0
  
-+    def restart(self, identifiers: list[str], all_accounts: bool = False) -> int:
++    def restart(
++        self, identifiers: list[str], all_accounts: bool = False,
++        report: Callable[[str], None] = error,
++    ) -> int:
 +        """Close the given accounts' windows and open them again.
 +
 +        A running window reads the session index only at start, so this is
 +        how it picks up what other windows changed, its No folder chats included.
 +        """
-+        code = self.quit(identifiers, all_accounts)
-+        return self.open(identifiers, all_accounts) or code
++        code = self.quit(identifiers, all_accounts, report)
++        return self.open(identifiers, all_accounts, report) or code
 +
      def show(self) -> None:
          """List every account's profile: open, signed in once, or never opened."""
          rows = self.profiles()
 diff --git a/src/claude_swap/menubar.py b/src/claude_swap/menubar.py
-index 74993a9f7ada7a525f795f701230a0ac3b925355..d4754e0c48d65612707da294bff5fe61fd3310ce 100644
+index 74993a9f7ada7a525f795f701230a0ac3b925355..129657e26daed27582910b2ab53b9a54f271c2eb 100644
 --- a/src/claude_swap/menubar.py
 +++ b/src/claude_swap/menubar.py
-@@ -15,6 +15,8 @@ unit-tested in CI; ``rumps`` is imported lazily inside the app glue.
+@@ -15,6 +15,7 @@ unit-tested in CI; ``rumps`` is imported lazily inside the app glue.
  
  from __future__ import annotations
  
-+import contextlib
-+import io
++import collections
  import json
  import logging
  import os
-@@ -39,6 +41,7 @@ ICON = "⇄"
+@@ -39,6 +40,7 @@ ICON = "⇄"
  REFRESH_CHOICES: tuple[int, ...] = (30, 60, 300)
  AUTO_THRESHOLD_CHOICES: tuple[int, ...] = (80, 90, 95, 98)
  TITLE_PCT_CHOICES: tuple[str, ...] = ("off", "5h", "7d", "both")
@@ -135,7 +213,7 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..d4754e0c48d65612707da294bff5fe61
  SWITCH_HISTORY_LIMIT = 10
  # How long an identical engine error stays quiet after being surfaced. The
  # engine retries every tick, so an unconditional notification is a storm; an
-@@ -102,6 +105,7 @@ class MenuBarSettings:
+@@ -102,6 +104,7 @@ class MenuBarSettings:
      so the CLI and the menu bar share one source of truth.
      """
  
@@ -143,7 +221,7 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..d4754e0c48d65612707da294bff5fe61
      show_account_name: bool = True
      title_pct: str = "both"  # one of TITLE_PCT_CHOICES
      title_scoped: bool = False  # append per-model weekly limits (e.g. Fable) to the title
-@@ -443,6 +447,56 @@ def format_account_label(
+@@ -443,6 +446,60 @@ def format_account_label(
      return f"{row} · {note}" if note else row
  
  
@@ -185,11 +263,15 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..d4754e0c48d65612707da294bff5fe61
 +def compact_account_label(
 +    email: str, usage: dict | str | None, alias: str | None = None,
 +    disabled: bool = False, now: float | None = None,
++    login_expires_at: float | None = None, quarantined: bool = False,
 +) -> str:
-+    """One account as the top of the menu shows it: name and its two windows."""
++    """One account as the top of the menu shows it: name, its two windows,
++    and the same re-login note the full label ends with."""
 +    name = alias or _local_part(email, 16)
 +    off = " · off" if disabled else ""
-+    return f"{name}   {compact_usage(usage, now)}{off}"
++    row = f"{name}   {compact_usage(usage, now)}{off}"
++    note = oauth.format_login_expiry(login_expires_at, quarantined, now)
++    return f"{row} · {note}" if note else row
 +
 +
 +def account_name(num: str, email: str, alias: str) -> str:
@@ -200,7 +282,7 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..d4754e0c48d65612707da294bff5fe61
  def _local_part(email: str, limit: int = 12) -> str:
      """Email text before '@', truncated with a trailing '*' marker."""
      local = email.split("@", 1)[0]
-@@ -497,6 +551,64 @@ def format_title(
+@@ -497,6 +554,64 @@ def format_title(
      return f"{icon} " + " · ".join(segments)
  
  
@@ -265,7 +347,7 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..d4754e0c48d65612707da294bff5fe61
  def format_usage_log(email: str, usage: dict | str | None) -> str | None:
      """A log line of an account's session (5h) and weekly (7d) limits.
  
-@@ -771,6 +883,7 @@ def run(switcher) -> int:
+@@ -771,6 +886,7 @@ def run(switcher) -> int:
      )
  
      from claude_swap.autoswitch import AutoSwitchEngine
@@ -273,17 +355,17 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..d4754e0c48d65612707da294bff5fe61
      from claude_swap.settings import load_settings, set_setting
      from claude_swap.snapshot_source import SnapshotSource
  
-@@ -788,6 +901,9 @@ def run(switcher) -> int:
+@@ -788,6 +904,9 @@ def run(switcher) -> int:
              # of a full pass per tick — which kept every token at its per-account
              # rate-limit edge. Reused across refreshes to hold its pacing state.
              self._snapshot_source = SnapshotSource(switcher)
 +            self._desktop = DesktopManager(switcher)
 +            self.desktop_profiles: list = []
-+            self._pending_alert: str | None = None  # set off the main thread, shown on it
++            self._alerts: collections.deque[str] = collections.deque()  # queued off the main thread, shown on it
              self.snapshot = dict(EMPTY_SNAPSHOT)
              self._dirty = False
              self._snapshot_at = 0.0
-@@ -843,6 +959,10 @@ def run(switcher) -> int:
+@@ -843,6 +962,10 @@ def run(switcher) -> int:
                      self.switcher._logger.debug("menubar snapshot failed", exc_info=True)
                      return
                  self._log_usage(snap)
@@ -294,17 +376,16 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..d4754e0c48d65612707da294bff5fe61
                  self.snapshot = snap
                  self._snapshot_at = time.time()
                  self._dirty = True  # picked up by on_sync_tick on the main thread
-@@ -874,6 +994,9 @@ def run(switcher) -> int:
+@@ -874,6 +997,8 @@ def run(switcher) -> int:
              self.refresh_async()
  
          def on_sync_tick(self, _timer):
-+            if self._pending_alert:
-+                message, self._pending_alert = self._pending_alert, None
-+                rumps.alert(title="Claude Desktop", message=message)
++            while self._alerts:
++                rumps.alert(title="Claude Desktop", message=self._alerts.popleft())
              if self._dirty:
                  self._dirty = False
                  self.rebuild_menu()
-@@ -1034,16 +1157,31 @@ def run(switcher) -> int:
+@@ -1034,16 +1159,31 @@ def run(switcher) -> int:
                  return 0
  
          # ---- menu construction -----------------------------------------------
@@ -320,10 +401,10 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..d4754e0c48d65612707da294bff5fe61
                  alias=self.snapshot.get("active_alias"),
                  attention=attention,
              )
-+            bars = self.settings.title_style == "bars"
-+            self._icon_nsimage = bars_image(
-+                AppKit, *bar_levels(self.snapshot["active_usage"])
-+            ) if bars else None
++            five, seven, maxed = bar_levels(self.snapshot["active_usage"])
++            # No reading at all shows the plain icon, not two empty bars.
++            bars = self.settings.title_style == "bars" and (five, seven) != (None, None)
++            self._icon_nsimage = bars_image(AppKit, five, seven, maxed) if bars else None
 +            try:
 +                self._nsapp.setStatusBarIcon()
 +                button = self._nsapp.nsstatusitem.button()
@@ -340,15 +421,16 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..d4754e0c48d65612707da294bff5fe61
              # Stop a rumps memory leak: rumps registers each menu item's callback
              # in the process-global NSApp._ns_to_py_and_callback, but Menu.clear()
              # never removes them, so rebuilding the whole menu on every refresh
-@@ -1070,16 +1208,17 @@ def run(switcher) -> int:
+@@ -1070,16 +1210,20 @@ def run(switcher) -> int:
                  login_expires_at, quarantined,
              ) in self.snapshot["accounts"]:
                  item = rumps.MenuItem(
 -                    format_account_label(
 -                        num, email, display, alias=alias, disabled=disabled, fetched_at=fetched_at,
--                        login_expires_at=login_expires_at, quarantined=quarantined,
--                    ),
-+                    compact_account_label(email, display, alias=alias, disabled=disabled),
++                    compact_account_label(
++                        email, display, alias=alias, disabled=disabled,
+                         login_expires_at=login_expires_at, quarantined=quarantined,
+                     ),
                      callback=self._make_switch_to(num),
                  )
                  item.state = 1 if is_active else 0
@@ -365,7 +447,7 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..d4754e0c48d65612707da294bff5fe61
                  account_items.append(item)
              if not account_items:
                  account_items.append(rumps.MenuItem("No managed accounts", callback=None))
-@@ -1091,15 +1230,16 @@ def run(switcher) -> int:
+@@ -1091,15 +1235,16 @@ def run(switcher) -> int:
                  _set_tooltip(health_item, self._engine_failure)
              self._health_item = health_item
  
@@ -385,7 +467,7 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..d4754e0c48d65612707da294bff5fe61
                  self._add_menu(rumps),
                  self._disable_menu(rumps),
                  self._remove_menu(rumps),
-@@ -1108,6 +1248,17 @@ def run(switcher) -> int:
+@@ -1108,6 +1253,17 @@ def run(switcher) -> int:
                  None,
                  self._settings_menu(rumps),
                  rumps.MenuItem("Refresh now", callback=self.on_refresh_now),
@@ -403,7 +485,7 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..d4754e0c48d65612707da294bff5fe61
                  rumps.MenuItem("Quit", callback=self.on_quit),
              ]
  
-@@ -1127,8 +1278,9 @@ def run(switcher) -> int:
+@@ -1127,8 +1283,9 @@ def run(switcher) -> int:
                  num, email, _is_active, _display, _last_good, alias, _disabled, _fetched_at,
                  _login_expires_at, _quarantined,
              ) in accounts:
@@ -415,7 +497,7 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..d4754e0c48d65612707da294bff5fe61
              return menu
  
          def _disable_menu(self, rumps):
-@@ -1150,6 +1302,95 @@ def run(switcher) -> int:
+@@ -1150,6 +1307,97 @@ def run(switcher) -> int:
                  menu.add(item)
              return menu
  
@@ -459,16 +541,21 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..d4754e0c48d65612707da294bff5fe61
 +            def cb(_sender):
 +                # Quitting waits for the window to close; keep the menu responsive.
 +                def work():
-+                    errors = io.StringIO()
++                    failures: list[str] = []
 +                    try:
-+                        with contextlib.redirect_stderr(errors):
-+                            self._desktop.restart([num])
-+                    except ClaudeSwitchError as exc:
-+                        errors.write(str(exc))
-+                    self._pending_alert = _ANSI.sub("", errors.getvalue()).strip() or None
-+                    self.refresh_async()
++                        self._desktop.restart([num], report=failures.append)
++                    except Exception as exc:
++                        failures.append(str(exc))
++                    finally:
++                        self._queue_alert(failures)
++                        self.refresh_async()
 +                threading.Thread(target=work, daemon=True).start()
 +            return cb
++
++        def _queue_alert(self, failures: list[str]) -> None:
++            message = "\n".join(_ANSI.sub("", f).strip() for f in failures).strip()
++            if message:
++                self._alerts.append(message)
 +
 +        def _bring_forward(self, data_dir) -> bool:
 +            """Activate the instance bound to ``data_dir``; ``open -a`` would
@@ -487,13 +574,10 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..d4754e0c48d65612707da294bff5fe61
 +            def cb(_sender):
 +                if data_dir is not None and self._bring_forward(data_dir):
 +                    return
-+                # open() reports per-account failures on stderr and keeps going.
-+                errors = io.StringIO()
-+                with contextlib.redirect_stderr(errors):
-+                    ok = self._guard(lambda: self._desktop.open(nums, every))
-+                detail = _ANSI.sub("", errors.getvalue()).strip()
-+                if ok and detail:
-+                    rumps.alert(title="Claude Desktop", message=detail)
++                # open() reports per-account failures and keeps going.
++                failures: list[str] = []
++                if self._guard(lambda: self._desktop.open(nums, every, report=failures.append)):
++                    self._queue_alert(failures)
 +                self.refresh_async()
 +            return cb
 +
@@ -511,7 +595,7 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..d4754e0c48d65612707da294bff5fe61
          def _history_menu(self, rumps):
              menu = rumps.MenuItem("Switch history")
              try:
-@@ -1168,6 +1409,12 @@ def run(switcher) -> int:
+@@ -1168,6 +1416,12 @@ def run(switcher) -> int:
  
          def _settings_menu(self, rumps):
              menu = rumps.MenuItem("Settings")
@@ -524,7 +608,7 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..d4754e0c48d65612707da294bff5fe61
              name_item = rumps.MenuItem("Show account name in menu bar", callback=self.on_toggle_name)
              name_item.state = 1 if self.settings.show_account_name else 0
              menu.add(name_item)
-@@ -1351,6 +1598,12 @@ def run(switcher) -> int:
+@@ -1351,6 +1605,12 @@ def run(switcher) -> int:
              self.settings.title_scoped = not self.settings.title_scoped
              self._save_and_rebuild()
  
@@ -538,7 +622,7 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..d4754e0c48d65612707da294bff5fe61
              def cb(_sender):
                  self.settings.title_pct = mode
 diff --git a/tests/test_desktop.py b/tests/test_desktop.py
-index c21eba2d94966cba126e3cb47b2fe8c923b2fc5b..41d0f020fc10f97fef7ffbf5357e21f95d655c8f 100644
+index c21eba2d94966cba126e3cb47b2fe8c923b2fc5b..9440ac279d3a1137ab6004785c89b5aa191230d2 100644
 --- a/tests/test_desktop.py
 +++ b/tests/test_desktop.py
 @@ -247,6 +247,18 @@ class TestRunningPids:
@@ -576,6 +660,38 @@ index c21eba2d94966cba126e3cb47b2fe8c923b2fc5b..41d0f020fc10f97fef7ffbf5357e21f9
      def test_quit_all_also_closes_a_profile_without_a_slot(self, manager, capsys):
          """``purge`` refuses on any open profile dir and says to run
          ``--quit --all``, so that must reach a profile whose account is gone."""
+@@ -1028,6 +1049,31 @@ class TestCli:
+         assert exc.value.code == 2
+         assert "--quit needs an account or --all" in capsys.readouterr().err
+ 
++    @pytest.mark.parametrize(
++        ("argv", "message"),
++        [
++            (["--restart"], "--restart needs an account or --all"),
++            (["--restart", "--quit", "2"], "--quit, --restart and --sync-envs are exclusive"),
++        ],
++    )
++    def test_restart_usage_errors(self, temp_home, capsys, argv, message):
++        with pytest.raises(SystemExit) as exc:
++            cli._desktop_command(argv)
++        assert exc.value.code == 2
++        assert message in capsys.readouterr().err
++
++    def test_restart_routes_accounts_and_all_to_the_manager(self, temp_home):
++        with patch("claude_swap.cli.ClaudeAccountSwitcher"), \
++             patch("claude_swap.cli._guard_root"), \
++             patch("claude_swap.desktop.DesktopManager") as cls:
++            cls.return_value.restart.return_value = 0
++            cli._desktop_command(["--restart", "2", "work"])
++            cli._desktop_command(["--restart", "--all"])
++        assert cls.return_value.restart.call_args_list == [
++            ((["2", "work"], False),), (([], True),),
++        ]
++        cls.return_value.open.assert_not_called()
++
+     def test_config_error_exits_one(self, temp_home, capsys):
+         with patch("claude_swap.cli.ClaudeAccountSwitcher"), \
+              patch("claude_swap.cli._guard_root"), \
 diff --git a/tests/test_desktop_envs.py b/tests/test_desktop_envs.py
 index 73a1091a3202d391b31a60f5d713af4839a72fe8..691e54d21064177e3b423371ce976c5add4ab1b6 100644
 --- a/tests/test_desktop_envs.py
@@ -590,10 +706,10 @@ index 73a1091a3202d391b31a60f5d713af4839a72fe8..691e54d21064177e3b423371ce976c5a
          (["2", "--from", ""], "--from only applies to --sync-envs"),
      ])
 diff --git a/tests/test_menubar.py b/tests/test_menubar.py
-index 12004354c73966f5d37c8b9c9c951f3687b05b05..ead239bf1ecda6c4f3fe9ccd3eed89fc1f49c4be 100644
+index 12004354c73966f5d37c8b9c9c951f3687b05b05..6529c8e93d5c8e4d116d52b130d116c7a2293330 100644
 --- a/tests/test_menubar.py
 +++ b/tests/test_menubar.py
-@@ -967,3 +967,45 @@ def test_format_title_attention_prefix():
+@@ -967,3 +967,54 @@ def test_format_title_attention_prefix():
      assert menubar.format_title(None, None, settings, attention=True) == "⚠ ⇄"
      assert menubar.format_title("loc@papaya.asia", _USAGE, settings, attention=True).startswith("⚠ ⇄ ")
      assert not menubar.format_title("loc@papaya.asia", _USAGE, settings).startswith("⚠")
@@ -626,6 +742,15 @@ index 12004354c73966f5d37c8b9c9c951f3687b05b05..ead239bf1ecda6c4f3fe9ccd3eed89fc
 +    assert menubar.compact_account_label("someone@x.io", usage, alias="work", disabled=True, now=0) == "work   5h 5% · off"
 +
 +
++def test_compact_account_label_ends_with_a_due_re_login():
++    usage = {"five_hour": {"pct": 5}}
++    label = menubar.compact_account_label(
++        "someone@x.io", usage, now=0, login_expires_at=86400 * 2,
++    )
++    assert label.startswith("someone   5h 5% · ")
++    assert label.endswith(menubar.oauth.format_login_expiry(86400 * 2, False, 0))
++
++
 +def test_bar_levels_are_the_share_left_and_flag_a_hit_model_limit():
 +    usage = {"five_hour": {"pct": 66}, "seven_day": {"pct": 18}, "scoped": [{"name": "Fable", "pct": 100}]}
 +    five, seven, maxed = menubar.bar_levels(usage, now=0)
@@ -639,18 +764,3 @@ index 12004354c73966f5d37c8b9c9c951f3687b05b05..ead239bf1ecda6c4f3fe9ccd3eed89fc
 +
 +def test_settings_default_to_bars():
 +    assert menubar.MenuBarSettings().title_style == "bars"
-diff --git a/uv.lock b/uv.lock
-index 21c988a303a6e53e766596075c2fe9cb0765e370..d3875c70008c95503054877638f7d9dfd6011947 100644
---- a/uv.lock
-+++ b/uv.lock
-@@ -2,6 +2,10 @@ version = 1
- revision = 5
- requires-python = ">=3.12"
- 
-+[options]
-+exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for backwards compatibility when using relative exclude-newer values.
-+exclude-newer-span = "P7D"
-+
- [[package]]
- name = "claude-swap"
- version = "1.2.0"

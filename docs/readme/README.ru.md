@@ -44,7 +44,7 @@ aswap unlink  # удалить его
 
 ### Отдельное окно Claude Desktop для каждого аккаунта
 
-Claude Desktop поддерживает только один вход в аккаунт одновременно. `cswap desktop 2` открывает аккаунт 2 в отдельном окне с собственным входом, а `cswap desktop --all` открывает все аккаунты. Вкладка Code в каждом окне показывает одни и те же локальные сессии. Подход заимствован у [guise](https://github.com/siddhjagani/guise).
+Claude Desktop поддерживает только один вход в аккаунт одновременно. `cswap desktop 2` открывает аккаунт 2 в отдельном окне с собственным входом, а `cswap desktop --all` открывает все аккаунты. Вкладка Code в каждом окне показывает одни и те же локальные сессии, но не мгновенно: cswap копирует их между окнами при открытии окна и при каждом обновлении строки меню, а уже открытое окно покажет копии после `cswap desktop --restart`. Подход заимствован у [guise](https://github.com/siddhjagani/guise).
 
 <img src="../images/cswap-desktop.png" alt="cswap desktop --all opening one Claude Desktop window per account, then cswap desktop listing both as open" width="820">
 
