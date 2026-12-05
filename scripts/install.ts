@@ -6,7 +6,8 @@
  *   bun run install:aswap   the aswap package, side by side with upstream cswap (command: aswap)
  *   bun run install:all     both
  *
- * Both wheels are self-contained (see scripts/build.ts).
+ * Both wheels are self-contained (see scripts/build.ts). On macOS they come
+ * with the menubar extra, which `cswap menubar` needs.
  */
 import { readdirSync } from "node:fs";
 import path from "node:path";
@@ -28,7 +29,8 @@ function wheel(prefix: string): string {
     console.error(`error: no ${prefix} wheel in dist/`);
     process.exit(1);
   }
-  return path.join("dist", name);
+  const file = path.join("dist", name);
+  return process.platform === "darwin" ? `${file}[menubar]` : file;
 }
 
 const target = process.argv[2] ?? "all";
