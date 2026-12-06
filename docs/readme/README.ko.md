@@ -44,7 +44,7 @@ aswap unlink  # 런처 제거
 
 ### 계정별 Claude Desktop 창
 
-Claude Desktop은 한 번에 하나의 로그인만 유지합니다. `cswap desktop 2`는 계정 2를 자체 로그인을 가진 별도 창으로 열고, `cswap desktop --all`은 모든 계정을 엽니다. 각 창의 Code 탭에는 같은 로컬 세션이 표시되지만 실시간은 아닙니다. cswap은 창을 열 때와 메뉴 막대를 새로 고칠 때마다 세션을 창 사이에 복사하며, 이미 열려 있는 창에는 `cswap desktop --restart 2` 후에 표시됩니다. Windows에서는 cswap 없이 연 Claude Desktop이 로그인한 계정에 새 세션만 이 방식으로 전달되며, 이미 표시된 세션의 변경과 삭제는 반영되지 않습니다. 이 방식은 [guise](https://github.com/siddhjagani/guise)를 따릅니다.
+Claude Desktop은 한 번에 하나의 로그인만 유지합니다. `cswap desktop 2`는 계정 2를 자체 로그인을 가진 별도 창으로 열고, `cswap desktop --all`은 모든 계정을 엽니다. Claude Desktop 자체가 로그인한 계정은 그 앱을 자신의 창으로 사용하며, Windows에서는 다른 계정처럼 별도 창을 갖습니다. 각 창의 Code 탭에는 같은 로컬 세션이 표시되지만 실시간은 아닙니다. cswap은 창을 열 때와 메뉴 막대를 새로 고칠 때마다 세션을 창 사이에 복사하며, 이미 열려 있는 창에는 `cswap desktop --restart 2` 후에 표시됩니다. Windows에서는 cswap 없이 연 Claude Desktop이 로그인한 계정에 새 세션만 이 방식으로 전달되며, 이미 표시된 세션의 변경과 삭제는 반영되지 않습니다. 이 방식은 [guise](https://github.com/siddhjagani/guise)를 따릅니다.
 
 <img src="../images/cswap-desktop.png" alt="cswap desktop --all opening one Claude Desktop window per account, then cswap desktop listing both as open" width="820">
 
