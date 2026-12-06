@@ -114,7 +114,7 @@ index d08090eef7d0b6deade862804d41ed922d7d1b9e..bf9b7d5a21c58ecd60302909e43d646b
      def _window_open(self, window: Path, stock: Path) -> bool:
          """Is a window open on the profile ``window``? The session sync
 diff --git a/src/claude_swap/desktop_index.py b/src/claude_swap/desktop_index.py
-index 38e518aa26d77cba8b55d1fac2e11d4b18fc62c7..784fb5701039f232f2974e006d14a7c2e8e46c09 100644
+index 1dcfec38a1497aa42bcd17e72307ae6c1d65d836..59ae42281b101f8fa530d87cb83ba9ea4e341746 100644
 --- a/src/claude_swap/desktop_index.py
 +++ b/src/claude_swap/desktop_index.py
 @@ -22,6 +22,11 @@ it was made never outranks a later save.
@@ -162,7 +162,7 @@ index 38e518aa26d77cba8b55d1fac2e11d4b18fc62c7..784fb5701039f232f2974e006d14a7c2
  def _dump(record: dict) -> str:
      return json.dumps(record, separators=(",", ":"), ensure_ascii=False)
  
-@@ -381,3 +398,173 @@ def sync(dirs: list[IndexDir], scratch_roots: list[Path], state_file: Path) -> i
+@@ -385,3 +402,173 @@ def sync(dirs: list[IndexDir], scratch_roots: list[Path], state_file: Path) -> i
          state_file, json.dumps({"dirs": synced, "partial": sorted(partial)})
      )
      return changes
@@ -337,7 +337,7 @@ index 38e518aa26d77cba8b55d1fac2e11d4b18fc62c7..784fb5701039f232f2974e006d14a7c2
 +                    os.unlink(tmp)
 +    return changes
 diff --git a/tests/test_desktop.py b/tests/test_desktop.py
-index 7bfd2aaf4a2c431363abc62b33ca3169567ee5b6..7aacb88c098b3b873d7c09409aaf8684a9dafbfe 100644
+index 4efe8e4e8d1dfc94f689e8d5134fc43e33e6ff9c..e92bd1e7c3c20584d6b0d4e92b3a22921cf5fdda 100644
 --- a/tests/test_desktop.py
 +++ b/tests/test_desktop.py
 @@ -860,6 +860,19 @@ class TestSharedState:
@@ -360,7 +360,7 @@ index 7bfd2aaf4a2c431363abc62b33ca3169567ee5b6..7aacb88c098b3b873d7c09409aaf8684
      def _three(self, tmp_path):
          dirs = [tmp_path / name for name in "abc"]
          for d in dirs:
-@@ -1065,6 +1078,188 @@ class TestSharedState:
+@@ -1096,6 +1109,188 @@ class TestSharedState:
          assert manager.sync_session_index() == 1
          assert (two / "local_b.json").read_text() == "b"
  

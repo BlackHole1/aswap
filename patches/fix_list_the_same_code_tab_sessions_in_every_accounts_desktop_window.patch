@@ -471,10 +471,10 @@ index 1259c1e548152c24128dd50a9b692e74fbc997fe..d08090eef7d0b6deade862804d41ed92
      def ensure_closed(self, account_num: str, email: str, action: str) -> None:
 diff --git a/src/claude_swap/desktop_index.py b/src/claude_swap/desktop_index.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..38e518aa26d77cba8b55d1fac2e11d4b18fc62c7
+index 0000000000000000000000000000000000000000..1dcfec38a1497aa42bcd17e72307ae6c1d65d836
 --- /dev/null
 +++ b/src/claude_swap/desktop_index.py
-@@ -0,0 +1,383 @@
+@@ -0,0 +1,387 @@
 +"""Keep every account's Code tab session index in step.
 +
 +Claude Desktop lists ``claude-code-sessions/<account uuid>/<org uuid>/``
@@ -741,12 +741,12 @@ index 0000000000000000000000000000000000000000..38e518aa26d77cba8b55d1fac2e11d4b
 +    read. The caller holds ``lock(state_file)``.
 +
 +    ``state_file`` remembers, per directory, the version of each record the
-+    last sync read or wrote. That tells a record deleted in one window from
++    last sync saw or wrote. That tells a record deleted in one window from
 +    one new to another, and lets an unchanged record skip being read. A
-+    directory a copy did not reach keeps its previous entry, and the record
-+    is listed as ``partial`` so the next sync retries it: one a ``live``
-+    directory holds in another version, or still holds after a delete,
-+    waits there for its window to close.
++    record whose newest version did not reach every directory is listed as
++    ``partial`` so the next sync retries it: one a ``live`` directory holds
++    in another version, or still holds after a delete, waits there for its
++    window to close.
 +    """
 +    seen, was_partial = _load_state(state_file)
 +    for d in dirs:
@@ -804,6 +804,10 @@ index 0000000000000000000000000000000000000000..38e518aa26d77cba8b55d1fac2e11d4b
 +        ):
 +            continue
 +        partial.add(name)
++        # What this sync saw is recorded where nothing lands too: only a
++        # save made after it undoes a delete.
++        for key, fp in copies.items():
++            synced[key][name] = fp[0]
 +        winner_key = max(copies, key=lambda k: copies[k][1])
 +        # Nothing can land while every other copy sits in an open window.
 +        if all(
@@ -888,7 +892,7 @@ index e59b5dd88518ec81c1ebb410ef6442e217e61886..c6841c4e1a2fed3e068ebb96e38417b8
      tab environments ``cswap desktop --sync-envs`` copies when no ``--from``
      is given.
 diff --git a/tests/test_desktop.py b/tests/test_desktop.py
-index f7242978f25a5b8fa565eb408c980000c386577e..7bfd2aaf4a2c431363abc62b33ca3169567ee5b6 100644
+index f7242978f25a5b8fa565eb408c980000c386577e..4efe8e4e8d1dfc94f689e8d5134fc43e33e6ff9c 100644
 --- a/tests/test_desktop.py
 +++ b/tests/test_desktop.py
 @@ -10,6 +10,7 @@ line. Nothing copies a login: the user signs in once per profile.
@@ -996,7 +1000,7 @@ index f7242978f25a5b8fa565eb408c980000c386577e..7bfd2aaf4a2c431363abc62b33ca3169
      def test_link_elsewhere_is_repointed(self, manager, stock, tmp_path):
          data_dir = manager.data_dir("1", "account1@example.com")
          data_dir.mkdir(parents=True)
-@@ -519,25 +565,575 @@ class TestSharedState:
+@@ -519,25 +565,606 @@ class TestSharedState:
          assert (data_dir / "spaces-present").is_dir()
          assert not (data_dir / "spaces-present").is_symlink()
  
@@ -1379,6 +1383,37 @@ index f7242978f25a5b8fa565eb408c980000c386577e..7bfd2aaf4a2c431363abc62b33ca3169
 +        assert self._sync([a, b, c], state) == 1
 +        assert [(d / "local_n.json").read_text() for d in (a, b, c)] == ["v2"] * 3
 +
++    def test_a_save_seen_while_every_window_was_open_is_older_than_a_later_delete(
++        self, tmp_path
++    ):
++        """Nothing lands while every window is open, but the save is one the
++        sync saw: a session deleted after it stays deleted."""
++        (a, b, c), state = self._three(tmp_path)
++        (a / "local_n.json").write_text("v1")
++        self._sync([a, b, c], state)
++        (b / "local_n.json").write_text("v2")
++        os.utime(b / "local_n.json", ns=(1, 9_000_000_000_000_000_000))
++        assert self._sync([a, b, c], state, live=[a, b, c]) == 0
++        assert json.loads(state.read_text())["partial"] == ["local_n.json"]
++        (a / "local_n.json").unlink()
++        assert self._sync([a, b, c], state, live=[a, b, c]) == 0
++        assert not (a / "local_n.json").exists()
++        assert self._sync([a, b, c], state) == 2
++        assert not any((d / "local_n.json").exists() for d in (a, b, c))
++
++    def test_a_save_made_after_the_one_a_sync_saw_still_undoes_a_delete(self, tmp_path):
++        (a, b, c), state = self._three(tmp_path)
++        (a / "local_n.json").write_text("v1")
++        self._sync([a, b, c], state)
++        (b / "local_n.json").write_text("v2")
++        os.utime(b / "local_n.json", ns=(1, 8_000_000_000_000_000_000))
++        self._sync([a, b, c], state, live=[a, b, c])
++        (a / "local_n.json").unlink()
++        (b / "local_n.json").write_text("v3!")
++        os.utime(b / "local_n.json", ns=(1, 9_000_000_000_000_000_000))
++        assert self._sync([a, b, c], state, live=[a, b, c]) == 1
++        assert (a / "local_n.json").read_text() == "v3!"
++
 +    @pytest.mark.parametrize("history", [
 +        b"\xff\xfe not utf-8",
 +        b"[]",
@@ -1578,7 +1613,7 @@ index f7242978f25a5b8fa565eb408c980000c386577e..7bfd2aaf4a2c431363abc62b33ca3169
      def test_stock_profile_location_per_platform(self, tmp_path, monkeypatch):
          home = Path.home()
          assert desktop.default_user_data_dir(Platform.MACOS) == (
-@@ -617,6 +1213,24 @@ class TestStockLoginGuard:
+@@ -617,6 +1244,24 @@ class TestStockLoginGuard:
              assert not desktop.stock_instance_running(app, Platform.MACOS)
          assert run.call_args.args[0][:2] == ["ps", "-axo"]
  
@@ -1603,7 +1638,7 @@ index f7242978f25a5b8fa565eb408c980000c386577e..7bfd2aaf4a2c431363abc62b33ca3169
      def test_stock_instance_ignores_what_another_profile_runs(self):
          # Everything a window on another profile leaves in the process
          # list without the flag, plus the host Chrome starts on its own.
-@@ -650,6 +1264,16 @@ class TestStockLoginGuard:
+@@ -650,6 +1295,16 @@ class TestStockLoginGuard:
                  run.return_value = MagicMock(stdout=others + stock)
                  assert desktop.stock_instance_running(app, Platform.LINUX)
  
