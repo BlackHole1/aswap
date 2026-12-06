@@ -20,7 +20,7 @@ again before the registries, since syncing the records can take a while.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/src/claude_swap/desktop.py b/src/claude_swap/desktop.py
-index 4f199e4a3b6d66957f1ee55b48cea5041bf122ed..a435e5d53c3c9db7199d0948f83d836a273c31ed 100644
+index 377140365488fe519e00a279e2001e14d4bf5343..8a06b51923c61eeae3de9bfa98a6f3a07c9f9f4a 100644
 --- a/src/claude_swap/desktop.py
 +++ b/src/claude_swap/desktop.py
 @@ -821,7 +821,9 @@ class DesktopManager:
@@ -106,13 +106,13 @@ index 4f199e4a3b6d66957f1ee55b48cea5041bf122ed..a435e5d53c3c9db7199d0948f83d836a
      def _window_open(self, window: Path, stock: Path) -> bool:
          """Is a window open on the profile ``window``? The session sync
 diff --git a/src/claude_swap/desktop_index.py b/src/claude_swap/desktop_index.py
-index 7dfc4760680e8c08edd1d5a0aaaedad8819ddfee..7e542284be78194cbb5fb5abf702581a44129940 100644
+index 6d38a38e6b7b5e6aeead87433954e0b98703b6b7..0078fc9653d10b0a19e0ee0c217d570a425be2c7 100644
 --- a/src/claude_swap/desktop_index.py
 +++ b/src/claude_swap/desktop_index.py
 @@ -22,6 +22,11 @@ it was made never outranks a later save.
- Whether a window is open is read once per sync, under the lock every sync
- holds. A window that starts after that read is not seen: a record it saves
- between the check of that record and its replacement is overwritten.
+ Whether a window is open is read under the lock every sync holds. A window
+ that starts after that read is not seen: a record it saves between the
+ check of that record and its replacement is overwritten.
 +
 +The worktree registry and side-session notes are per window too:
 +``sync_worktrees`` and ``sync_notes`` share them the same way, so a session
@@ -154,7 +154,7 @@ index 7dfc4760680e8c08edd1d5a0aaaedad8819ddfee..7e542284be78194cbb5fb5abf702581a
  def _dump(record: dict) -> str:
      return json.dumps(record, separators=(",", ":"), ensure_ascii=False)
  
-@@ -379,3 +396,169 @@ def sync(dirs: list[IndexDir], scratch_roots: list[Path], state_file: Path) -> i
+@@ -370,3 +387,166 @@ def sync(dirs: list[IndexDir], scratch_roots: list[Path], state_file: Path) -> i
          state_file, json.dumps({"dirs": synced, "partial": sorted(partial)})
      )
      return changes
@@ -218,7 +218,6 @@ index 7dfc4760680e8c08edd1d5a0aaaedad8819ddfee..7e542284be78194cbb5fb5abf702581a
 +    The caller holds ``lock``.
 +    """
 +    loaded: dict[Path, dict] = {}
-+    live = {registry.path: registry.live for registry in registries}
 +    # Registries this sync may write, by the version to replace (None: create).
 +    writable: dict[Path, str | None] = {}
 +    versions = []
@@ -266,7 +265,7 @@ index 7dfc4760680e8c08edd1d5a0aaaedad8819ddfee..7e542284be78194cbb5fb5abf702581a
 +        if expected is None and versions:
 +            new = {"schemaVersion": max(versions), **new}
 +        text = json.dumps(new, indent="\t", ensure_ascii=False)
-+        if _publish(path, text, expected, live=live[path]) is not None:
++        if _publish(path, text, expected) is not None:
 +            changes += 1
 +    return changes
 +
@@ -313,9 +312,7 @@ index 7dfc4760680e8c08edd1d5a0aaaedad8819ddfee..7e542284be78194cbb5fb5abf702581a
 +                os.close(fd)
 +                shutil.copy2(src, tmp)
 +                # Still the version chosen: a newer save is the next sync's.
-+                if src.lstat().st_mtime_ns == mtime and _install(
-+                    tmp, target, expected, window.live
-+                ):
++                if src.lstat().st_mtime_ns == mtime and _install(tmp, target, expected):
 +                    changes += 1
 +                    continue
 +            except OSError:
@@ -325,7 +322,7 @@ index 7dfc4760680e8c08edd1d5a0aaaedad8819ddfee..7e542284be78194cbb5fb5abf702581a
 +                    os.unlink(tmp)
 +    return changes
 diff --git a/tests/test_desktop.py b/tests/test_desktop.py
-index a13da3e2b1269abde600083818f8c46b90358db6..dd671095e507d05f1e828dc83f0a771134deed49 100644
+index 690eff3adc55ebbd93c9e5bd0d70f1eff7604528..bf059ccf5fb821cd363c301b6f60d26c02e98345 100644
 --- a/tests/test_desktop.py
 +++ b/tests/test_desktop.py
 @@ -815,6 +815,19 @@ class TestSharedState:
@@ -348,8 +345,8 @@ index a13da3e2b1269abde600083818f8c46b90358db6..dd671095e507d05f1e828dc83f0a7711
      def _three(self, tmp_path):
          dirs = [tmp_path / name for name in "abc"]
          for d in dirs:
-@@ -989,6 +1002,155 @@ class TestSharedState:
-             assert manager.sync_session_index() == 1
+@@ -977,6 +990,174 @@ class TestSharedState:
+         assert manager.sync_session_index() == 1
          assert (two / "local_b.json").read_text() == "b"
  
 +    def _registry(self, profile, worktrees, **extra):
@@ -436,7 +433,7 @@ index a13da3e2b1269abde600083818f8c46b90358db6..dd671095e507d05f1e828dc83f0a7711
 +        manager.sync_session_index()
 +        assert set(json.loads(theirs.read_text())["worktrees"]) == {"wt-a", "wt-b"}
 +
-+    def test_without_hard_links_an_open_window_gains_no_note_or_registry(
++    def test_without_hard_links_no_note_or_registry_is_created(
 +        self, manager, index, stock, tmp_path
 +    ):
 +        data_dir = self._open(manager, "2")
@@ -446,15 +443,34 @@ index a13da3e2b1269abde600083818f8c46b90358db6..dd671095e507d05f1e828dc83f0a7711
 +        self._registry(stock, {"wt-a": self._worktree(tmp_path, "wt-a", "local_s")})
 +        copy = data_dir / desktop_index.SIDE_NOTES / "local_p" / "new.md"
 +        made = data_dir / desktop_index.WORKTREE_REGISTRY
-+        with patch.object(desktop_index.os, "link", side_effect=OSError(1, "not permitted")):
-+            with patch.object(desktop, "running_pids", return_value=[7]), \
-+                 patch.object(desktop_index, "replace_with_retry") as rename:
-+                assert manager.sync_session_index() == 0
-+            rename.assert_not_called()
-+            assert not copy.exists() and not made.exists()
-+            assert not list(copy.parent.glob("*.tmp")) and not list(data_dir.glob("*.tmp"))
-+            assert manager.sync_session_index() == 2
++        with patch.object(desktop_index.os, "link", side_effect=OSError(1, "not permitted")), \
++             patch.object(desktop_index, "replace_with_retry") as rename:
++            assert manager.sync_session_index() == 0
++        rename.assert_not_called()
++        assert not copy.exists() and not made.exists()
++        assert not list(copy.parent.glob("*.tmp")) and not list(data_dir.glob("*.tmp"))
++        assert manager.sync_session_index() == 2
 +        assert copy.read_text() == "new" and made.exists()
++
++    def test_a_new_registry_never_lands_on_one_made_meanwhile(
++        self, manager, index, stock, tmp_path
++    ):
++        """The window can start, and write its registry, after the sync saw
++        it closed and without one."""
++        data_dir = self._open(manager, "2")
++        self._registry(stock, {"wt-a": self._worktree(tmp_path, "wt-a", "local_s")})
++        made = data_dir / desktop_index.WORKTREE_REGISTRY
++        install = desktop_index._install
++
++        def create_meanwhile(tmp, target, expected):
++            if target == made:
++                made.write_text("made by the app")
++            return install(tmp, target, expected)
++
++        with patch.object(desktop_index, "_install", side_effect=create_meanwhile):
++            manager.sync_session_index()
++        assert made.read_text() == "made by the app"
++        assert not list(data_dir.glob("*.tmp"))
 +
 +    def test_an_open_window_only_gains_the_notes_it_lacks(self, manager, index, stock):
 +        data_dir = self._open(manager, "2")

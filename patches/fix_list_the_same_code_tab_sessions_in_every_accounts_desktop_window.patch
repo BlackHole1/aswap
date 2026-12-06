@@ -54,7 +54,7 @@ index 5f9d8eaf588d956569bd7b79698754de5abbb559..569efc12bbc06d5c40e0c366602322e7
              "settings, SSH connections and, on macOS, environment variables) "
              "with a copy of another account's, named by --from or the "
 diff --git a/src/claude_swap/desktop.py b/src/claude_swap/desktop.py
-index 1259c1e548152c24128dd50a9b692e74fbc997fe..4f199e4a3b6d66957f1ee55b48cea5041bf122ed 100644
+index 1259c1e548152c24128dd50a9b692e74fbc997fe..377140365488fe519e00a279e2001e14d4bf5343 100644
 --- a/src/claude_swap/desktop.py
 +++ b/src/claude_swap/desktop.py
 @@ -21,7 +21,11 @@ fresh profile shows none of the sessions the stock install already has.
@@ -149,7 +149,7 @@ index 1259c1e548152c24128dd50a9b692e74fbc997fe..4f199e4a3b6d66957f1ee55b48cea504
              try:
                  launch(app, data_dir, self.platform)
              except SessionError as exc:
-@@ -716,80 +742,186 @@ class DesktopManager:
+@@ -716,80 +742,190 @@ class DesktopManager:
  
      # -- shared state ------------------------------------------------------
  
@@ -371,12 +371,16 @@ index 1259c1e548152c24128dd50a9b692e74fbc997fe..4f199e4a3b6d66957f1ee55b48cea504
 -        to ``conflicts/<dest.name>/<relative path>``, so the stock copy is
 +        only when both copies are byte-identical; archived-session lists
 +        are unioned, unless ``union`` is off because a window may be
-+        rewriting the one under ``src``; any other differing copy is moved to
++        rewriting the one under ``src``. A list set aside instead is not
++        merged later and need not be: it is the app's hint of which records
++        to skip reading at start (Desktop 18.35363.2), and a record it does
++        not name is read and carries ``isArchived`` itself. Any other
++        differing copy is moved to
 +        ``conflicts/<dest.name>/<relative path>``, so the stock copy is
          never overwritten and the profile's copy is never lost. ``dest`` is
          removed once empty; an OSError propagates and leaves the remaining
          files in place for the next try. Returns how many files were set
-@@ -805,13 +937,16 @@ class DesktopManager:
+@@ -805,13 +941,16 @@ class DesktopManager:
          for path in sorted(dest.rglob("*"), reverse=True):
              rel = path.relative_to(dest)
              target = src / rel
@@ -394,7 +398,7 @@ index 1259c1e548152c24128dd50a9b692e74fbc997fe..4f199e4a3b6d66957f1ee55b48cea504
                  target = conflicts / dest.name / rel
                  set_aside += 1
              cls._mkdir_private(target.parent)
-@@ -819,6 +954,32 @@ class DesktopManager:
+@@ -819,6 +958,32 @@ class DesktopManager:
          dest.rmdir()
          return set_aside
  
@@ -429,10 +433,10 @@ index 1259c1e548152c24128dd50a9b692e74fbc997fe..4f199e4a3b6d66957f1ee55b48cea504
      def ensure_closed(self, account_num: str, email: str, action: str) -> None:
 diff --git a/src/claude_swap/desktop_index.py b/src/claude_swap/desktop_index.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..7dfc4760680e8c08edd1d5a0aaaedad8819ddfee
+index 0000000000000000000000000000000000000000..6d38a38e6b7b5e6aeead87433954e0b98703b6b7
 --- /dev/null
 +++ b/src/claude_swap/desktop_index.py
-@@ -0,0 +1,381 @@
+@@ -0,0 +1,372 @@
 +"""Keep every account's Code tab session index in step.
 +
 +Claude Desktop lists ``claude-code-sessions/<account uuid>/<org uuid>/``
@@ -454,9 +458,9 @@ index 0000000000000000000000000000000000000000..7dfc4760680e8c08edd1d5a0aaaedad8
 +A copy keeps the modification time of the version it copies, so the time
 +it was made never outranks a later save.
 +
-+Whether a window is open is read once per sync, under the lock every sync
-+holds. A window that starts after that read is not seen: a record it saves
-+between the check of that record and its replacement is overwritten.
++Whether a window is open is read under the lock every sync holds. A window
++that starts after that read is not seen: a record it saves between the
++check of that record and its replacement is overwritten.
 +"""
 +
 +from __future__ import annotations
@@ -599,43 +603,34 @@ index 0000000000000000000000000000000000000000..7dfc4760680e8c08edd1d5a0aaaedad8
 +            return
 +
 +
-+def _install(tmp: str, target: Path, expected: str | None, live: bool = False) -> bool:
++def _install(tmp: str, target: Path, expected: str | None) -> bool:
 +    """Move the finished ``tmp`` to ``target`` only while ``target`` is
 +    still the version ``expected`` names (None: absent). False when it is
 +    not, or when it cannot be done safely; ``tmp`` is then left for the
 +    caller to remove.
 +
 +    An absent target is created through a hard link, which fails when the
-+    name exists, so it never lands on a file made meanwhile. A filesystem
-+    without hard links gets a check and a rename instead, as a replacement
-+    always does. A save can still land between that check and the rename,
-+    so a ``live`` target, one an open window may save, is never renamed
-+    onto: without hard links it waits until its window is closed.
++    name exists, so it never lands on a file made meanwhile; on a
++    filesystem without hard links nothing is created. A replacement is a
++    check and a rename. A save can still land between the two, which is
++    why callers replace only files no open window saves.
 +    """
 +    if expected is None:
 +        try:
 +            os.link(tmp, target)
-+        except FileExistsError:
-+            return False
 +        except OSError:
-+            if live or os.path.lexists(target):
-+                return False
-+        else:
-+            _drop(tmp)
-+            return True
-+    elif live:
-+        return False
-+    else:
-+        now = _fingerprint(target)
-+        if now is None or now[0] != expected:
 +            return False
++        _drop(tmp)
++        return True
++    now = _fingerprint(target)
++    if now is None or now[0] != expected:
++        return False
 +    replace_with_retry(tmp, target)
 +    return True
 +
 +
 +def _publish(
-+    target: Path, text: str, expected: str | None, mtime_ns: int | None = None,
-+    live: bool = False,
++    target: Path, text: str, expected: str | None, mtime_ns: int | None = None
 +) -> str | None:
 +    """Write ``text`` to ``target`` through a temp file and ``_install``,
 +    dated ``mtime_ns`` when given. Returns the fingerprint written, or None
@@ -651,7 +646,7 @@ index 0000000000000000000000000000000000000000..7dfc4760680e8c08edd1d5a0aaaedad8
 +            os.utime(tmp, ns=(mtime_ns, mtime_ns))
 +        # Read back: a filesystem may round the time it was given.
 +        written = _stamp(os.stat(tmp))
-+        if _install(tmp, target, expected, live):
++        if _install(tmp, target, expected):
 +            return written
 +    except OSError:
 +        pass
@@ -791,7 +786,7 @@ index 0000000000000000000000000000000000000000..7dfc4760680e8c08edd1d5a0aaaedad8
 +                    continue
 +                if d.live:
 +                    continue
-+            fp = _publish(target, text, expected, copies[winner_key][1], d.live)
++            fp = _publish(target, text, expected, copies[winner_key][1])
 +            if fp is None:
 +                continue
 +            landed[key] = fp
@@ -844,7 +839,7 @@ index e59b5dd88518ec81c1ebb410ef6442e217e61886..c6841c4e1a2fed3e068ebb96e38417b8
      tab environments ``cswap desktop --sync-envs`` copies when no ``--from``
      is given.
 diff --git a/tests/test_desktop.py b/tests/test_desktop.py
-index f7242978f25a5b8fa565eb408c980000c386577e..a13da3e2b1269abde600083818f8c46b90358db6 100644
+index f7242978f25a5b8fa565eb408c980000c386577e..690eff3adc55ebbd93c9e5bd0d70f1eff7604528 100644
 --- a/tests/test_desktop.py
 +++ b/tests/test_desktop.py
 @@ -10,6 +10,7 @@ line. Nothing copies a login: the user signs in once per profile.
@@ -952,7 +947,7 @@ index f7242978f25a5b8fa565eb408c980000c386577e..a13da3e2b1269abde600083818f8c46b
      def test_link_elsewhere_is_repointed(self, manager, stock, tmp_path):
          data_dir = manager.data_dir("1", "account1@example.com")
          data_dir.mkdir(parents=True)
-@@ -519,25 +565,499 @@ class TestSharedState:
+@@ -519,25 +565,487 @@ class TestSharedState:
          assert (data_dir / "spaces-present").is_dir()
          assert not (data_dir / "spaces-present").is_symlink()
  
@@ -1359,31 +1354,19 @@ index f7242978f25a5b8fa565eb408c980000c386577e..a13da3e2b1269abde600083818f8c46b
 +            desktop_index._drop(str(tmp))
 +        assert not tmp.exists()
 +
-+    def test_a_filesystem_without_hard_links_still_gets_new_records(self, manager, index):
++    def test_a_filesystem_without_hard_links_gets_no_new_record(self, manager, index):
++        """A rename standing in for the link could land on a record the app
++        made between the check and the rename, in a window that just opened."""
 +        self._open(manager, "2")
 +        one = index / "uuid-1" / "org-1"
 +        two = index / "uuid-2" / "org-2"
 +        (one / "local_b.json").write_text("b")
-+        with patch.object(desktop_index.os, "link", side_effect=OSError(1, "not permitted")):
-+            assert manager.sync_session_index() == 1
-+        assert (two / "local_b.json").read_text() == "b"
-+
-+    def test_without_hard_links_an_open_window_gains_no_record_until_it_closes(
-+        self, manager, index
-+    ):
-+        """The rename that stands in for the link would land on a record the
-+        app made between the check and the rename."""
-+        self._open(manager, "2")
-+        one = index / "uuid-1" / "org-1"
-+        two = index / "uuid-2" / "org-2"
-+        (one / "local_b.json").write_text("b")
-+        with patch.object(desktop_index.os, "link", side_effect=OSError(1, "not permitted")):
-+            with patch.object(desktop, "running_pids", return_value=[7]), \
-+                 patch.object(desktop_index, "replace_with_retry") as rename:
-+                assert manager.sync_session_index() == 0
-+            rename.assert_not_called()
-+            assert sorted(p.name for p in two.iterdir()) == ["local_a.json"]
-+            assert manager.sync_session_index() == 1
++        with patch.object(desktop_index.os, "link", side_effect=OSError(1, "not permitted")), \
++             patch.object(desktop_index, "replace_with_retry") as rename:
++            assert manager.sync_session_index() == 0
++        rename.assert_not_called()
++        assert sorted(p.name for p in two.iterdir()) == ["local_a.json"]
++        assert manager.sync_session_index() == 1
 +        assert (two / "local_b.json").read_text() == "b"
 +
 +    def test_the_only_org_dir_stands_in_for_an_unknown_org(self, manager, index):
@@ -1458,7 +1441,7 @@ index f7242978f25a5b8fa565eb408c980000c386577e..a13da3e2b1269abde600083818f8c46b
      def test_stock_profile_location_per_platform(self, tmp_path, monkeypatch):
          home = Path.home()
          assert desktop.default_user_data_dir(Platform.MACOS) == (
-@@ -617,6 +1137,24 @@ class TestStockLoginGuard:
+@@ -617,6 +1125,24 @@ class TestStockLoginGuard:
              assert not desktop.stock_instance_running(app, Platform.MACOS)
          assert run.call_args.args[0][:2] == ["ps", "-axo"]
  
