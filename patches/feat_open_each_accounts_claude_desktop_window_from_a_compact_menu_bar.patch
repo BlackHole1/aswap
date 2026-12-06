@@ -236,7 +236,7 @@ index 47db4e06a4f26aa163dbb6700a2e7ba9fbdc56be..1259c1e548152c24128dd50a9b692e74
          """List every account's profile: open, signed in once, or never opened."""
          rows = self.profiles()
 diff --git a/src/claude_swap/menubar.py b/src/claude_swap/menubar.py
-index 74993a9f7ada7a525f795f701230a0ac3b925355..129657e26daed27582910b2ab53b9a54f271c2eb 100644
+index 74993a9f7ada7a525f795f701230a0ac3b925355..0b71b8f251a55a38cff0e841cfb126aa1f28b0e8 100644
 --- a/src/claude_swap/menubar.py
 +++ b/src/claude_swap/menubar.py
 @@ -15,6 +15,7 @@ unit-tested in CI; ``rumps`` is imported lazily inside the app glue.
@@ -247,7 +247,16 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..129657e26daed27582910b2ab53b9a54
  import json
  import logging
  import os
-@@ -39,6 +40,7 @@ ICON = "⇄"
+@@ -24,6 +25,8 @@ import re
+ import sys
+ import threading
+ import time
++from collections.abc import Callable
++from concurrent.futures import Future, ThreadPoolExecutor
+ from dataclasses import asdict, dataclass, fields
+ from datetime import datetime, timezone
+ from pathlib import Path
+@@ -39,6 +42,7 @@ ICON = "⇄"
  REFRESH_CHOICES: tuple[int, ...] = (30, 60, 300)
  AUTO_THRESHOLD_CHOICES: tuple[int, ...] = (80, 90, 95, 98)
  TITLE_PCT_CHOICES: tuple[str, ...] = ("off", "5h", "7d", "both")
@@ -255,7 +264,7 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..129657e26daed27582910b2ab53b9a54
  SWITCH_HISTORY_LIMIT = 10
  # How long an identical engine error stays quiet after being surfaced. The
  # engine retries every tick, so an unconditional notification is a storm; an
-@@ -102,6 +104,7 @@ class MenuBarSettings:
+@@ -102,6 +106,7 @@ class MenuBarSettings:
      so the CLI and the menu bar share one source of truth.
      """
  
@@ -263,7 +272,7 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..129657e26daed27582910b2ab53b9a54
      show_account_name: bool = True
      title_pct: str = "both"  # one of TITLE_PCT_CHOICES
      title_scoped: bool = False  # append per-model weekly limits (e.g. Fable) to the title
-@@ -443,6 +446,60 @@ def format_account_label(
+@@ -443,6 +448,60 @@ def format_account_label(
      return f"{row} · {note}" if note else row
  
  
@@ -324,7 +333,7 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..129657e26daed27582910b2ab53b9a54
  def _local_part(email: str, limit: int = 12) -> str:
      """Email text before '@', truncated with a trailing '*' marker."""
      local = email.split("@", 1)[0]
-@@ -497,6 +554,64 @@ def format_title(
+@@ -497,6 +556,64 @@ def format_title(
      return f"{icon} " + " · ".join(segments)
  
  
@@ -389,7 +398,43 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..129657e26daed27582910b2ab53b9a54
  def format_usage_log(email: str, usage: dict | str | None) -> str | None:
      """A log line of an account's session (5h) and weekly (7d) limits.
  
-@@ -771,6 +886,7 @@ def run(switcher) -> int:
+@@ -628,6 +745,35 @@ def _adapt_snapshot(snap) -> dict:
+     }
+ 
+ 
++class DesktopActions:
++    """Runs Claude Desktop window actions one at a time, in the order they
++    were asked for, off the thread that asked.
++
++    Closing a window waits for it to exit, which would hold up the menu;
++    and a restart still waiting beside a Close all would open again what
++    that just closed. An action is called with a ``report`` for each
++    failure and may raise; what it reported goes to ``alert`` and ``done``
++    runs after it either way.
++    """
++
++    def __init__(self, alert: Callable[[list[str]], None], done: Callable[[], None]):
++        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cswap-desktop")
++        self._alert = alert
++        self._done = done
++
++    def submit(self, action: Callable[[Callable[[str], None]], object]) -> Future:
++        def work():
++            failures: list[str] = []
++            try:
++                action(failures.append)
++            except Exception as exc:
++                failures.append(str(exc))
++            finally:
++                self._alert(failures)
++                self._done()
++        return self._pool.submit(work)
++
++
+ def _take_worker_snapshot(
+     snapshot_source, *, full: bool, has_engine: bool
+ ) -> tuple[dict, bool]:
+@@ -771,6 +917,7 @@ def run(switcher) -> int:
      )
  
      from claude_swap.autoswitch import AutoSwitchEngine
@@ -397,17 +442,18 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..129657e26daed27582910b2ab53b9a54
      from claude_swap.settings import load_settings, set_setting
      from claude_swap.snapshot_source import SnapshotSource
  
-@@ -788,6 +904,9 @@ def run(switcher) -> int:
+@@ -788,6 +935,10 @@ def run(switcher) -> int:
              # of a full pass per tick — which kept every token at its per-account
              # rate-limit edge. Reused across refreshes to hold its pacing state.
              self._snapshot_source = SnapshotSource(switcher)
 +            self._desktop = DesktopManager(switcher)
 +            self.desktop_profiles: list = []
 +            self._alerts: collections.deque[str] = collections.deque()  # queued off the main thread, shown on it
++            self._desktop_actions = DesktopActions(self._queue_alert, self.refresh_async)
              self.snapshot = dict(EMPTY_SNAPSHOT)
              self._dirty = False
              self._snapshot_at = 0.0
-@@ -843,6 +962,10 @@ def run(switcher) -> int:
+@@ -843,6 +994,10 @@ def run(switcher) -> int:
                      self.switcher._logger.debug("menubar snapshot failed", exc_info=True)
                      return
                  self._log_usage(snap)
@@ -418,7 +464,7 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..129657e26daed27582910b2ab53b9a54
                  self.snapshot = snap
                  self._snapshot_at = time.time()
                  self._dirty = True  # picked up by on_sync_tick on the main thread
-@@ -874,6 +997,8 @@ def run(switcher) -> int:
+@@ -874,6 +1029,8 @@ def run(switcher) -> int:
              self.refresh_async()
  
          def on_sync_tick(self, _timer):
@@ -427,7 +473,7 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..129657e26daed27582910b2ab53b9a54
              if self._dirty:
                  self._dirty = False
                  self.rebuild_menu()
-@@ -1034,16 +1159,31 @@ def run(switcher) -> int:
+@@ -1034,16 +1191,31 @@ def run(switcher) -> int:
                  return 0
  
          # ---- menu construction -----------------------------------------------
@@ -463,7 +509,7 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..129657e26daed27582910b2ab53b9a54
              # Stop a rumps memory leak: rumps registers each menu item's callback
              # in the process-global NSApp._ns_to_py_and_callback, but Menu.clear()
              # never removes them, so rebuilding the whole menu on every refresh
-@@ -1070,16 +1210,20 @@ def run(switcher) -> int:
+@@ -1070,16 +1242,20 @@ def run(switcher) -> int:
                  login_expires_at, quarantined,
              ) in self.snapshot["accounts"]:
                  item = rumps.MenuItem(
@@ -489,7 +535,7 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..129657e26daed27582910b2ab53b9a54
                  account_items.append(item)
              if not account_items:
                  account_items.append(rumps.MenuItem("No managed accounts", callback=None))
-@@ -1091,15 +1235,16 @@ def run(switcher) -> int:
+@@ -1091,15 +1267,16 @@ def run(switcher) -> int:
                  _set_tooltip(health_item, self._engine_failure)
              self._health_item = health_item
  
@@ -509,7 +555,7 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..129657e26daed27582910b2ab53b9a54
                  self._add_menu(rumps),
                  self._disable_menu(rumps),
                  self._remove_menu(rumps),
-@@ -1108,6 +1253,17 @@ def run(switcher) -> int:
+@@ -1108,6 +1285,17 @@ def run(switcher) -> int:
                  None,
                  self._settings_menu(rumps),
                  rumps.MenuItem("Refresh now", callback=self.on_refresh_now),
@@ -527,7 +573,7 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..129657e26daed27582910b2ab53b9a54
                  rumps.MenuItem("Quit", callback=self.on_quit),
              ]
  
-@@ -1127,8 +1283,9 @@ def run(switcher) -> int:
+@@ -1127,8 +1315,9 @@ def run(switcher) -> int:
                  num, email, _is_active, _display, _last_good, alias, _disabled, _fetched_at,
                  _login_expires_at, _quarantined,
              ) in accounts:
@@ -539,7 +585,7 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..129657e26daed27582910b2ab53b9a54
              return menu
  
          def _disable_menu(self, rumps):
-@@ -1150,6 +1307,97 @@ def run(switcher) -> int:
+@@ -1150,6 +1339,89 @@ def run(switcher) -> int:
                  menu.add(item)
              return menu
  
@@ -581,17 +627,9 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..129657e26daed27582910b2ab53b9a54
 +
 +        def _make_restart_desktop(self, num):
 +            def cb(_sender):
-+                # Quitting waits for the window to close; keep the menu responsive.
-+                def work():
-+                    failures: list[str] = []
-+                    try:
-+                        self._desktop.restart([num], report=failures.append)
-+                    except Exception as exc:
-+                        failures.append(str(exc))
-+                    finally:
-+                        self._queue_alert(failures)
-+                        self.refresh_async()
-+                threading.Thread(target=work, daemon=True).start()
++                self._desktop_actions.submit(
++                    lambda report: self._desktop.restart([num], report=report)
++                )
 +            return cb
 +
 +        def _queue_alert(self, failures: list[str]) -> None:
@@ -617,10 +655,9 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..129657e26daed27582910b2ab53b9a54
 +                if data_dir is not None and self._bring_forward(data_dir):
 +                    return
 +                # open() reports per-account failures and keeps going.
-+                failures: list[str] = []
-+                if self._guard(lambda: self._desktop.open(nums, every, report=failures.append)):
-+                    self._queue_alert(failures)
-+                self.refresh_async()
++                self._desktop_actions.submit(
++                    lambda report: self._desktop.open(nums, every, report=report)
++                )
 +            return cb
 +
 +        def on_close_desktops(self, _sender):
@@ -631,13 +668,14 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..129657e26daed27582910b2ab53b9a54
 +                cancel="Cancel",
 +            ) != 1:
 +                return
-+            if self._guard(lambda: self._desktop.quit([], all_accounts=True)):
-+                self.refresh_async()
++            self._desktop_actions.submit(
++                lambda report: self._desktop.quit([], all_accounts=True, report=report)
++            )
 +
          def _history_menu(self, rumps):
              menu = rumps.MenuItem("Switch history")
              try:
-@@ -1168,6 +1416,12 @@ def run(switcher) -> int:
+@@ -1168,6 +1440,12 @@ def run(switcher) -> int:
  
          def _settings_menu(self, rumps):
              menu = rumps.MenuItem("Settings")
@@ -650,7 +688,7 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..129657e26daed27582910b2ab53b9a54
              name_item = rumps.MenuItem("Show account name in menu bar", callback=self.on_toggle_name)
              name_item.state = 1 if self.settings.show_account_name else 0
              menu.add(name_item)
-@@ -1351,6 +1605,12 @@ def run(switcher) -> int:
+@@ -1351,6 +1629,12 @@ def run(switcher) -> int:
              self.settings.title_scoped = not self.settings.title_scoped
              self._save_and_rebuild()
  
@@ -774,10 +812,44 @@ index 73a1091a3202d391b31a60f5d713af4839a72fe8..691e54d21064177e3b423371ce976c5a
          (["2", "--from", ""], "--from only applies to --sync-envs"),
      ])
 diff --git a/tests/test_menubar.py b/tests/test_menubar.py
-index 12004354c73966f5d37c8b9c9c951f3687b05b05..6529c8e93d5c8e4d116d52b130d116c7a2293330 100644
+index 12004354c73966f5d37c8b9c9c951f3687b05b05..905bfbbff62224e5df73ea55602a3b25804be1e0 100644
 --- a/tests/test_menubar.py
 +++ b/tests/test_menubar.py
-@@ -967,3 +967,54 @@ def test_format_title_attention_prefix():
+@@ -598,6 +598,33 @@ def test_adapt_snapshot_empty():
+     assert menubar._adapt_snapshot(_FakeSnap([])) == menubar.EMPTY_SNAPSHOT
+ 
+ 
++def test_desktop_actions_run_one_at_a_time_in_the_order_asked():
++    """A restart still waiting for its window to close must finish before a
++    Close all asked after it runs, or it would reopen what that closed."""
++    import threading
++
++    alerts, done, ran = [], [], []
++    actions = menubar.DesktopActions(alerts.append, lambda: done.append(len(ran)))
++    release = threading.Event()
++
++    def restart(report):
++        release.wait(5)
++        ran.append("restart")
++        report("still closing")
++
++    def close_all(report):
++        ran.append("close all")
++        raise ClaudeSwitchError("no app")
++
++    first, second = actions.submit(restart), actions.submit(close_all)
++    assert ran == []
++    release.set()
++    first.result(5), second.result(5)
++    assert ran == ["restart", "close all"]
++    assert alerts == [["still closing"], ["no app"]]
++    assert done == [1, 2]
++
++
+ def test_take_worker_snapshot_bypasses_store_only_on_explicit_refresh():
+     calls = []
+ 
+@@ -967,3 +994,54 @@ def test_format_title_attention_prefix():
      assert menubar.format_title(None, None, settings, attention=True) == "⚠ ⇄"
      assert menubar.format_title("loc@papaya.asia", _USAGE, settings, attention=True).startswith("⚠ ⇄ ")
      assert not menubar.format_title("loc@papaya.asia", _USAGE, settings).startswith("⚠")
