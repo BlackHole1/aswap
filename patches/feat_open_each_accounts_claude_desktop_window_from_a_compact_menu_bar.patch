@@ -26,7 +26,7 @@ index d8cffa78e4eca6dc289c0e3876d124ea7af52a7f..aa5014d7b8b0e654e16e5a8de7353a48
  
  `cswap menubar` runs from a small wrapper app, `/Applications/claude-swap Menubar.app`, that it builds (and refreshes after upgrades) on every start. The wrapper gives it the bundle identifier `com.claude-swap.menubar`, which menu bar managers (Dimble, Ice, Bartender, SaneBar) need to list, hide and order the icon. If `/Applications` is not writable the bundle lands in the data directory with a one-line warning; there, the first time a manager hides anything the icon goes down with it. Set `CLAUDE_SWAP_NO_BUNDLE=1` to run in the plain interpreter instead.
 diff --git a/src/claude_swap/cli.py b/src/claude_swap/cli.py
-index e8acefde6583a9fd18d60ec03a375903a563df4d..3631df2a34652fceb0103875eacf86ee18efb247 100644
+index 18d03899c67a928bbf9fb13cf1f359d412e7b59c..5f9d8eaf588d956569bd7b79698754de5abbb559 100644
 --- a/src/claude_swap/cli.py
 +++ b/src/claude_swap/cli.py
 @@ -478,6 +478,7 @@ Examples:
@@ -82,10 +82,10 @@ index e8acefde6583a9fd18d60ec03a375903a563df4d..3631df2a34652fceb0103875eacf86ee
    %(prog)s desktop                    which accounts have a window open
    %(prog)s chrome <num|email ...>     open Chrome as an account, own profile + extension
 diff --git a/src/claude_swap/desktop.py b/src/claude_swap/desktop.py
-index 1b7add78bba827d8572fcb7217a4b877f76b81a6..9e46d8e97042d45535af4689fffe1c45458bea23 100644
+index 47db4e06a4f26aa163dbb6700a2e7ba9fbdc56be..1259c1e548152c24128dd50a9b692e74fbc997fe 100644
 --- a/src/claude_swap/desktop.py
 +++ b/src/claude_swap/desktop.py
-@@ -46,6 +46,7 @@ import subprocess
+@@ -39,6 +39,7 @@ import subprocess
  import sys
  import time
  import uuid
@@ -93,7 +93,28 @@ index 1b7add78bba827d8572fcb7217a4b877f76b81a6..9e46d8e97042d45535af4689fffe1c45
  from dataclasses import dataclass
  from pathlib import Path
  from typing import TYPE_CHECKING
-@@ -400,6 +401,12 @@ def main_pids(pids: list[int], platform: Platform | None = None) -> list[int]:
+@@ -359,6 +360,20 @@ def quit_instance(
+     return True
+ 
+ 
++def wait_closed(
++    data_dir: Path, timeout: float = QUIT_TIMEOUT_S, platform: Platform | None = None
++) -> bool:
++    """Wait until nothing runs on ``data_dir``; False when something still
++    does after ``timeout``. ``quit_instance`` returns right after its forced
++    round, before those processes are gone."""
++    deadline = time.monotonic() + timeout
++    while running_pids(data_dir, platform):
++        if time.monotonic() >= deadline:
++            return False
++        time.sleep(0.2)
++    return True
++
++
+ def main_pids(pids: list[int], platform: Platform | None = None) -> list[int]:
+     """The browser processes among ``pids``: every helper carries a
+     ``--type=`` on its command line, the process that owns the window does
+@@ -384,6 +399,12 @@ def main_pids(pids: list[int], platform: Platform | None = None) -> list[int]:
      return found
  
  
@@ -106,7 +127,7 @@ index 1b7add78bba827d8572fcb7217a4b877f76b81a6..9e46d8e97042d45535af4689fffe1c45
  def _signal(pids: list[int], *, force: bool, platform: Platform) -> None:
      for pid in pids:
          try:
-@@ -519,7 +526,9 @@ class DesktopManager:
+@@ -503,7 +524,9 @@ class DesktopManager:
              ))
          return rows
  
@@ -117,7 +138,7 @@ index 1b7add78bba827d8572fcb7217a4b877f76b81a6..9e46d8e97042d45535af4689fffe1c45
          """(number, email) per requested account; unknown ones are reported
          and skipped so the rest still open."""
          if all_accounts:
-@@ -529,7 +538,7 @@ class DesktopManager:
+@@ -513,7 +536,7 @@ class DesktopManager:
              try:
                  number, email, _ = self.switcher.resolve_account(ident)
              except AccountNotFoundError:
@@ -126,7 +147,7 @@ index 1b7add78bba827d8572fcb7217a4b877f76b81a6..9e46d8e97042d45535af4689fffe1c45
                  targets.append(None)
                  continue
              targets.append((number, email))
-@@ -565,12 +574,16 @@ class DesktopManager:
+@@ -549,12 +572,16 @@ class DesktopManager:
  
      # -- commands ----------------------------------------------------------
  
@@ -146,7 +167,7 @@ index 1b7add78bba827d8572fcb7217a4b877f76b81a6..9e46d8e97042d45535af4689fffe1c45
          if not targets:
              print(muted("No accounts stored yet; add one with 'cswap add'."))
              return 0
-@@ -592,7 +605,7 @@ class DesktopManager:
+@@ -576,7 +603,7 @@ class DesktopManager:
              try:
                  launch(app, data_dir, self.platform)
              except SessionError as exc:
@@ -155,7 +176,7 @@ index 1b7add78bba827d8572fcb7217a4b877f76b81a6..9e46d8e97042d45535af4689fffe1c45
                  failed = True
                  continue
              if first_time:
-@@ -605,13 +618,16 @@ class DesktopManager:
+@@ -589,13 +616,16 @@ class DesktopManager:
              self.warn_if_stock_login(number)
          return 1 if failed else 0
  
@@ -174,7 +195,7 @@ index 1b7add78bba827d8572fcb7217a4b877f76b81a6..9e46d8e97042d45535af4689fffe1c45
          failed = any(t is None for t in targets)
          seen: set[str] = set()
          for target in targets:
-@@ -633,6 +649,18 @@ class DesktopManager:
+@@ -617,6 +647,39 @@ class DesktopManager:
                      print(f"  {name} {accent('closed')} {dimmed('(no account slot)')}")
          return 1 if failed else 0
  
@@ -182,13 +203,34 @@ index 1b7add78bba827d8572fcb7217a4b877f76b81a6..9e46d8e97042d45535af4689fffe1c45
 +        self, identifiers: list[str], all_accounts: bool = False,
 +        report: Callable[[str], None] = error,
 +    ) -> int:
-+        """Close the given accounts' windows and open them again.
++        """Close the given accounts' windows and open them again; ``--all``
++        restarts the windows that are open and opens no other.
 +
 +        A running window reads the session index only at start, so this is
-+        how it picks up what other windows changed, its No folder chats included.
++        how it picks up what other windows changed, its No folder chats
++        included. A window still closing when the wait runs out is reported
++        and not reopened: ``open`` would take it for the open window, skip
++        the session sync and leave the account with no window once it exits.
++        Returns 1 when any requested account could not be restarted.
 +        """
-+        code = self.quit(identifiers, all_accounts, report)
-+        return self.open(identifiers, all_accounts, report) or code
++        targets = self._targets(identifiers, all_accounts, report)
++        failed = any(t is None for t in targets)
++        for target in targets:
++            if target is None:
++                continue
++            number, email = target
++            data_dir = self.data_dir(number, email)
++            label = f"{number}. {email}"
++            if quit_instance(data_dir, platform=self.platform):
++                if not wait_closed(data_dir, platform=self.platform):
++                    report(f"  {label}: its window is still closing; not reopened")
++                    failed = True
++                    continue
++                print(f"  {label} {accent('closed')}")
++            elif all_accounts:
++                continue
++            failed = bool(self.open([number], report=report)) or failed
++        return 1 if failed else 0
 +
      def show(self) -> None:
          """List every account's profile: open, signed in once, or never opened."""
@@ -622,10 +664,10 @@ index 74993a9f7ada7a525f795f701230a0ac3b925355..129657e26daed27582910b2ab53b9a54
              def cb(_sender):
                  self.settings.title_pct = mode
 diff --git a/tests/test_desktop.py b/tests/test_desktop.py
-index c21eba2d94966cba126e3cb47b2fe8c923b2fc5b..9440ac279d3a1137ab6004785c89b5aa191230d2 100644
+index 9822723caf3bcbab6e4730001a3fa9bed739b176..f7242978f25a5b8fa565eb408c980000c386577e 100644
 --- a/tests/test_desktop.py
 +++ b/tests/test_desktop.py
-@@ -247,6 +247,18 @@ class TestRunningPids:
+@@ -246,6 +246,18 @@ class TestRunningPids:
          assert sorted(found) == sorted(p.pid for p in procs[:2])
  
  
@@ -644,7 +686,7 @@ index c21eba2d94966cba126e3cb47b2fe8c923b2fc5b..9440ac279d3a1137ab6004785c89b5aa
  class TestQuit:
      def test_term_goes_to_the_browser_process_only(self, tmp_path):
          """Helpers carry ``--type=``; the one that does not owns the window."""
-@@ -370,6 +382,15 @@ class TestManager:
+@@ -369,6 +381,41 @@ class TestManager:
          assert "1. account1@example.com closed" in out
          assert "2. account2@example.com not open" in out
  
@@ -657,10 +699,36 @@ index c21eba2d94966cba126e3cb47b2fe8c923b2fc5b..9440ac279d3a1137ab6004785c89b5aa
 +            assert manager.restart(["1"]) == 0
 +        assert calls == ["quit", "sync", "launch"]
 +
++    def test_restart_does_not_reopen_a_window_that_is_still_closing(self, manager):
++        """``open`` would take the dying window for the open one and skip
++        the session sync."""
++        failures = []
++        with patch.object(desktop, "quit_instance", return_value=True), \
++             patch.object(desktop, "wait_closed", return_value=False), \
++             patch.object(manager, "open") as reopen:
++            assert manager.restart(["1"], report=failures.append) == 1
++        reopen.assert_not_called()
++        assert failures == ["  1. account1@example.com: its window is still closing; not reopened"]
++
++    def test_restart_all_reopens_only_the_windows_that_were_open(self, manager):
++        with patch.object(desktop, "quit_instance", side_effect=[True, False]), \
++             patch.object(desktop, "wait_closed", return_value=True), \
++             patch.object(manager, "open", return_value=0) as reopen:
++            assert manager.restart([], all_accounts=True) == 0
++        assert [c.args[0] for c in reopen.call_args_list] == [["1"]]
++
++    def test_wait_closed_gives_up_after_the_timeout(self, tmp_path):
++        with patch.object(desktop, "running_pids", side_effect=[[5], []]), \
++             patch.object(desktop.time, "sleep"):
++            assert desktop.wait_closed(tmp_path, platform=Platform.MACOS)
++        with patch.object(desktop, "running_pids", return_value=[5]), \
++             patch.object(desktop.time, "sleep"):
++            assert not desktop.wait_closed(tmp_path, timeout=0, platform=Platform.MACOS)
++
      def test_quit_all_also_closes_a_profile_without_a_slot(self, manager, capsys):
          """``purge`` refuses on any open profile dir and says to run
          ``--quit --all``, so that must reach a profile whose account is gone."""
-@@ -1028,6 +1049,31 @@ class TestCli:
+@@ -892,6 +939,31 @@ class TestCli:
          assert exc.value.code == 2
          assert "--quit needs an account or --all" in capsys.readouterr().err
  

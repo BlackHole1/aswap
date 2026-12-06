@@ -44,7 +44,7 @@ Pour mettre à jour, lancez `aswap upgrade`. La commande appelle `uv tool upgrad
 
 ### Une fenêtre Claude Desktop par compte
 
-Claude Desktop ne garde qu'une connexion à la fois. `cswap desktop 2` ouvre le compte 2 dans sa propre fenêtre, avec sa propre connexion, et `cswap desktop --all` ouvre tous les comptes. L'onglet Code de chaque fenêtre affiche les mêmes sessions locales, mais pas en direct : cswap les copie entre les fenêtres à l'ouverture d'une fenêtre et à chaque actualisation de la barre des menus, et une fenêtre déjà ouverte affiche les copies après `cswap desktop --restart`. L'approche s'inspire de [guise](https://github.com/siddhjagani/guise).
+Claude Desktop ne garde qu'une connexion à la fois. `cswap desktop 2` ouvre le compte 2 dans sa propre fenêtre, avec sa propre connexion, et `cswap desktop --all` ouvre tous les comptes. L'onglet Code de chaque fenêtre affiche les mêmes sessions locales, mais pas en direct : cswap les copie entre les fenêtres à l'ouverture d'une fenêtre et à chaque actualisation de la barre des menus, et une fenêtre déjà ouverte affiche les copies après `cswap desktop --restart 2`. L'approche s'inspire de [guise](https://github.com/siddhjagani/guise).
 
 <img src="../images/cswap-desktop.png" alt="cswap desktop --all opening one Claude Desktop window per account, then cswap desktop listing both as open" width="820">
 

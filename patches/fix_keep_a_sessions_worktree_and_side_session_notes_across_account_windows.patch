@@ -12,10 +12,14 @@ window. The session sync now copies missing registry entries between
 windows, leases each session's current worktree (from the shared index) to
 it in every window, and copies side-session notes, newest copy winning.
 
+The app loads a registry once and writes all of it back, so an open
+window's registry is left alone and its notes only gain what is missing.
+A window with no registry yet gets one.
+
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/src/claude_swap/desktop.py b/src/claude_swap/desktop.py
-index 677388c1fa1a662b5a02c61a2ee23602eeb6756e..7dc51b964eb8ffe07e3e26096fc746683251e18d 100644
+index 10bdca93778d2bb066526fcd593239c9b05d154e..594d27ad5a193696b0e7d2f89b687111a425629b 100644
 --- a/src/claude_swap/desktop.py
 +++ b/src/claude_swap/desktop.py
 @@ -57,6 +57,7 @@ from claude_swap.fsutil import (
@@ -26,7 +30,7 @@ index 677388c1fa1a662b5a02c61a2ee23602eeb6756e..7dc51b964eb8ffe07e3e26096fc74668
  from claude_swap.models import Platform
  from claude_swap.printer import accent, bold_accent, dimmed, error, muted, warning
  from claude_swap.session import QUARANTINE_DIRNAME, slugify_email
-@@ -773,7 +774,9 @@ class DesktopManager:
+@@ -808,7 +809,9 @@ class DesktopManager:
  
      def sync_session_index(self) -> int:
          """Copy Code tab session records between every account's index so
@@ -37,54 +41,70 @@ index 677388c1fa1a662b5a02c61a2ee23602eeb6756e..7dc51b964eb8ffe07e3e26096fc74668
  
          Covers the account the stock app is signed in as and every account
          whose profile exists; returns how many files changed. Does nothing
-@@ -800,19 +803,31 @@ class DesktopManager:
-                 if not profile.is_dir():
-                     continue
-             dirs.append(desktop_index.IndexDir(path, profile))
+@@ -836,27 +839,42 @@ class DesktopManager:
+             else:
+                 continue
+             dirs.append((path, profile, own))
 -        if len(dirs) < 2:
 -            return 0
          profiles = self.switcher.backup_dir / DESKTOP_DIRNAME
--        scratch = [stock / desktop_index.SCRATCH] + sorted(
--            d / desktop_index.SCRATCH
--            for d in (profiles.iterdir() if profiles.is_dir() else [])
--            if d.is_dir()
-+        windows = [stock] + sorted(
-+            d for d in (profiles.iterdir() if profiles.is_dir() else []) if d.is_dir()
+         windows = [stock] + sorted(
+             d for d in (profiles.iterdir() if profiles.is_dir() else []) if d.is_dir()
          )
 +        if len(windows) < 2:
 +            return 0
+         live = {w: self._window_open(w, stock) for w in windows}
 +        state = profiles / SESSION_SYNC_STATE
 +        changes = 0
          try:
--            return desktop_index.sync(dirs, scratch, profiles / SESSION_SYNC_STATE)
+-            # The stock app and the account's own window both save into
+-            # the index of the account they are signed in as.
+-            return desktop_index.sync(
+-                [
+-                    desktop_index.IndexDir(path, profile, live[profile] or live.get(own, False))
+-                    for path, profile, own in dirs
+-                ],
+-                [w / desktop_index.SCRATCH for w in windows],
+-                profiles / SESSION_SYNC_STATE,
+-            )
 +            if len(dirs) >= 2:
 +                scratch = [w / desktop_index.SCRATCH for w in windows]
-+                changes += desktop_index.sync(dirs, scratch, state)
++                # The stock app and the account's own window both save into
++                # the index of the account they are signed in as.
++                changes += desktop_index.sync(
++                    [
++                        desktop_index.IndexDir(path, profile, live[profile] or live.get(own, False))
++                        for path, profile, own in dirs
++                    ],
++                    scratch, state,
++                )
 +            leased: dict[str, str] = {}
-+            for d in dirs:
-+                leased.update(desktop_index.leases(d.path))
++            for path, _, _ in dirs:
++                leased.update(desktop_index.leases(path))
++
++            def per_window(name: str) -> list[desktop_index.WindowFile]:
++                return [desktop_index.WindowFile(w / name, live[w]) for w in windows]
++
 +            with FileLock(state.with_suffix(".lock")):
 +                changes += desktop_index.sync_worktrees(
-+                    [w / desktop_index.WORKTREE_REGISTRY for w in windows], leased
++                    per_window(desktop_index.WORKTREE_REGISTRY), leased
 +                )
-+                changes += desktop_index.sync_notes(
-+                    [w / desktop_index.SIDE_NOTES for w in windows]
-+                )
++                changes += desktop_index.sync_notes(per_window(desktop_index.SIDE_NOTES))
          except (OSError, LockError) as exc:
              print(dimmed(f"  not syncing Code tab sessions: {exc}"))
 -            return 0
 +        return changes
  
-     def _merge_aside(self, src: Path, dest: Path, label: str, name: str) -> bool:
-         """``_merge_into`` with differing files kept under a fresh run
+     def _window_open(self, window: Path, stock: Path) -> bool:
+         """Is a window open on the profile ``window``? The session sync
 diff --git a/src/claude_swap/desktop_index.py b/src/claude_swap/desktop_index.py
-index f6182011c7dc360a48b101bc49b6d63c7bffb3bc..b5a0829753be4a081033d23d40437ee1e455bf4a 100644
+index 089c4ac464afd4ef3bcb8741a458700dd95d4471..309305a87e1095728ac3ddcadcbf2e76723e95c6 100644
 --- a/src/claude_swap/desktop_index.py
 +++ b/src/claude_swap/desktop_index.py
-@@ -11,6 +11,11 @@ filed under its own window's "No folder" (``claim_origin``).
- 
- A window reads the index only at start, so a copy lands in another window
- the next time that window opens.
+@@ -18,6 +18,11 @@ gain what is missing, by an exclusive create that cannot land on a save;
+ replacing and deleting there wait for a sync that finds the window closed.
+ A copy keeps the modification time of the version it copies, so the time
+ it was made never outranks a later save.
 +
 +The worktree registry and side-session notes are per window too:
 +``sync_worktrees`` and ``sync_notes`` share them the same way, so a session
@@ -93,16 +113,16 @@ index f6182011c7dc360a48b101bc49b6d63c7bffb3bc..b5a0829753be4a081033d23d40437ee1
  """
  
  from __future__ import annotations
-@@ -18,6 +23,8 @@ from __future__ import annotations
+@@ -25,6 +30,8 @@ from __future__ import annotations
  import contextlib
  import json
  import os
 +import shutil
 +import stat
  import tempfile
+ import time
  from dataclasses import dataclass
- from pathlib import Path
-@@ -36,6 +43,8 @@ RECORD_SUFFIX = ".json"
+@@ -44,6 +51,8 @@ RECORD_SUFFIX = ".json"
  # The app's hint of which records are archived; it rebuilds a missing one.
  ARCHIVED_HINT = "archived-sessions.idx"
  SCRATCH = "scratch-workspaces"
@@ -111,30 +131,59 @@ index f6182011c7dc360a48b101bc49b6d63c7bffb3bc..b5a0829753be4a081033d23d40437ee1
  
  
  @dataclass(frozen=True)
-@@ -257,3 +266,109 @@ def sync(dirs: list[IndexDir], scratch_roots: list[Path], state_file: Path) -> i
-                 (Path(key) / ARCHIVED_HINT).unlink()
+@@ -56,6 +65,14 @@ class IndexDir:
+     live: bool = False
+ 
+ 
++@dataclass(frozen=True)
++class WindowFile:
++    """A file or directory one window keeps, and whether that window is open."""
++
++    path: Path
++    live: bool = False
++
++
+ def _dump(record: dict) -> str:
+     return json.dumps(record, separators=(",", ":"), ensure_ascii=False)
+ 
+@@ -339,3 +356,157 @@ def sync(dirs: list[IndexDir], scratch_roots: list[Path], state_file: Path) -> i
          atomic_write_text(state_file, json.dumps({"dirs": synced}))
          return changes
+ 
++
++# Record path -> (fingerprint, what ``leases`` read from that version).
++# Records run to megabytes and a menu bar refresh asks every time.
++_LEASES: dict[str, tuple[str, tuple[str, str] | None]] = {}
++
++
++def _lease(path: Path) -> tuple[str, str] | None:
++    try:
++        record = json.loads(path.read_text(encoding="utf-8"))
++    except (OSError, ValueError):
++        return None
++    if not isinstance(record, dict) or record.get("isArchived"):
++        return None
++    worktree, session = record.get("worktreeName"), record.get("sessionId")
++    if isinstance(worktree, str) and isinstance(session, str) and worktree:
++        return worktree, session
++    return None
 +
 +
 +def leases(index: Path) -> dict[str, str]:
 +    """Worktree name -> the session whose record is in it, for every live
-+    session in ``index``."""
++    session in ``index``. A record is read again only once it changed."""
 +    found = {}
-+    for name, _ in _listing(index).items():
-+        try:
-+            record = json.loads((index / name).read_text(encoding="utf-8"))
-+        except (OSError, ValueError):
-+            continue
-+        if not isinstance(record, dict) or record.get("isArchived"):
-+            continue
-+        worktree, session = record.get("worktreeName"), record.get("sessionId")
-+        if isinstance(worktree, str) and isinstance(session, str) and worktree:
-+            found[worktree] = session
++    for name, (fingerprint, _) in _listing(index).items():
++        path = index / name
++        cached = _LEASES.get(str(path))
++        if cached is None or cached[0] != fingerprint:
++            cached = _LEASES[str(path)] = (fingerprint, _lease(path))
++        if cached[1] is not None:
++            found[cached[1][0]] = cached[1][1]
 +    return found
 +
 +
-+def sync_worktrees(registries: list[Path], leased: dict[str, str]) -> int:
++def sync_worktrees(registries: list[WindowFile], leased: dict[str, str]) -> int:
 +    """Give every window's worktree registry the worktrees the others made.
 +
 +    Each window keeps its own ``git-worktrees.json``; a session resumed in a
@@ -144,22 +193,41 @@ index f6182011c7dc360a48b101bc49b6d63c7bffb3bc..b5a0829753be4a081033d23d40437ee1
 +    the shared index) takes the copy that leases it to that session. Every
 +    other entry a registry has stays as the app wrote it. Returns how many
 +    registries changed.
++
++    The app (Desktop 18.35363.2) loads the registry once, keeps it in memory
++    and writes all of it back, so an open window's registry is left alone.
++    A window that has none yet gets one holding the entries and the newest
++    ``schemaVersion`` of the others; the keys it leaves out
++    (``untrackedDirGc``, ``pendingTombstones``) the app reads with a default.
 +    """
-+    loaded: dict[Path, tuple[dict, str]] = {}
-+    for path in registries:
++    loaded: dict[Path, dict] = {}
++    # Registries this sync may write, by the version to replace (None: create).
++    writable: dict[Path, str | None] = {}
++    versions = []
++    for registry in registries:
++        path = registry.path
 +        fp = _fingerprint(path)
 +        if fp is None:
++            if path.parent.is_dir() and not os.path.lexists(path):
++                loaded[path] = {"worktrees": {}}
++                writable[path] = None
 +            continue
 +        try:
 +            data = json.loads(path.read_text(encoding="utf-8"))
 +        except (OSError, ValueError):
 +            continue
-+        if isinstance(data, dict) and isinstance(data.get("worktrees"), dict):
-+            loaded[path] = (data, fp[0])
++        if not isinstance(data, dict) or not isinstance(data.get("worktrees"), dict):
++            continue
++        loaded[path] = data
++        if not registry.live:
++            writable[path] = fp[0]
++        if isinstance(data.get("schemaVersion"), int):
++            versions.append(data["schemaVersion"])
 +    changes = 0
-+    for path, (data, fp) in loaded.items():
++    for path, expected in writable.items():
++        data = loaded[path]
 +        merged = dict(data["worktrees"])
-+        for other, (other_data, _) in loaded.items():
++        for other, other_data in loaded.items():
 +            if other == path:
 +                continue
 +            for name, entry in other_data["worktrees"].items():
@@ -176,18 +244,24 @@ index f6182011c7dc360a48b101bc49b6d63c7bffb3bc..b5a0829753be4a081033d23d40437ee1
 +                    merged[name] = entry
 +        if merged == data["worktrees"]:
 +            continue
-+        text = json.dumps({**data, "worktrees": merged}, indent="\t", ensure_ascii=False)
-+        if _publish(path, text, fp) is not None:
++        new = {**data, "worktrees": merged}
++        if expected is None and versions:
++            new = {"schemaVersion": max(versions), **new}
++        text = json.dumps(new, indent="\t", ensure_ascii=False)
++        if _publish(path, text, expected) is not None:
 +            changes += 1
 +    return changes
 +
 +
-+def sync_notes(dirs: list[Path]) -> int:
++def sync_notes(dirs: list[WindowFile]) -> int:
 +    """Copy side-session notes between windows: every file reaches every
-+    directory, the newest copy of a path winning. Nothing is deleted.
-+    Returns how many files it wrote."""
++    directory, the newest copy of a path winning. Nothing is deleted, and an
++    open window's directory only gains the notes it lacks. A note that
++    cannot be copied is skipped; the rest still are. Returns how many files
++    it wrote."""
 +    newest: dict[Path, tuple[int, Path]] = {}
-+    for root in dirs:
++    for window in dirs:
++        root = window.path
 +        for top, _, names in os.walk(root):
 +            for name in names:
 +                src = Path(top) / name
@@ -202,32 +276,41 @@ index f6182011c7dc360a48b101bc49b6d63c7bffb3bc..b5a0829753be4a081033d23d40437ee1
 +                    newest[rel] = (st.st_mtime_ns, src)
 +    changes = 0
 +    for rel, (mtime, src) in sorted(newest.items()):
-+        for root in dirs:
-+            target = root / rel
++        for window in dirs:
++            target = window.path / rel
++            tmp = None
 +            try:
-+                if target.lstat().st_mtime_ns >= mtime:
-+                    continue
-+            except FileNotFoundError:
-+                pass
-+            target.parent.mkdir(parents=True, exist_ok=True)
-+            fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f"{target.name}.", suffix=".tmp")
-+            os.close(fd)
-+            try:
++                try:
++                    st = target.lstat()
++                except FileNotFoundError:
++                    expected = None
++                else:
++                    if st.st_mtime_ns >= mtime or window.live:
++                        continue
++                    expected = _stamp(st)
++                target.parent.mkdir(parents=True, exist_ok=True)
++                fd, tmp = tempfile.mkstemp(
++                    dir=target.parent, prefix=f"{target.name}.", suffix=".tmp"
++                )
++                os.close(fd)
 +                shutil.copy2(src, tmp)
-+                replace_with_retry(tmp, target)
++                # Still the version chosen: a newer save is the next sync's.
++                if src.lstat().st_mtime_ns == mtime and _install(tmp, target, expected):
++                    changes += 1
++                    continue
 +            except OSError:
++                pass
++            if tmp is not None:
 +                with contextlib.suppress(OSError):
 +                    os.unlink(tmp)
-+                continue
-+            changes += 1
 +    return changes
 diff --git a/tests/test_desktop.py b/tests/test_desktop.py
-index 7b07e9cb59dfed2a6459da1a976b7dcbae76d767..0ca9d19ec4b72e8afc99b0ea72f58188947860a9 100644
+index ffbb8db92d009a6bc6024a8c7a58d27211f5764e..8130a3c5f302f45dd8fd371a9b6a85e0c013a7fa 100644
 --- a/tests/test_desktop.py
 +++ b/tests/test_desktop.py
-@@ -634,6 +634,54 @@ class TestSharedState:
-             manager.sync_session_index()
-         assert (two / "local_a.json").read_text() == "saved by the app"
+@@ -803,6 +803,125 @@ class TestSharedState:
+             assert manager.sync_session_index() == 1
+         assert (two / "local_b.json").read_text() == "b"
  
 +    def _registry(self, profile, worktrees, **extra):
 +        path = profile / desktop_index.WORKTREE_REGISTRY
@@ -262,6 +345,77 @@ index 7b07e9cb59dfed2a6459da1a976b7dcbae76d767..0ca9d19ec4b72e8afc99b0ea72f58188
 +        before = mine.read_text(), theirs.read_text()
 +        manager.sync_session_index()
 +        assert (mine.read_text(), theirs.read_text()) == before
++
++    def test_leases_read_a_record_again_only_once_it_changed(self, tmp_path):
++        record = tmp_path / "local_s.json"
++        record.write_text(json.dumps({"sessionId": "local_s", "worktreeName": "wt-a"}))
++        assert desktop_index.leases(tmp_path) == {"wt-a": "local_s"}
++        with patch.object(desktop_index, "_lease") as read:
++            assert desktop_index.leases(tmp_path) == {"wt-a": "local_s"}
++        read.assert_not_called()
++        record.write_text(json.dumps({"sessionId": "local_s", "worktreeName": "wt-b2"}))
++        assert desktop_index.leases(tmp_path) == {"wt-b2": "local_s"}
++        record.write_text(json.dumps({"sessionId": "local_s", "worktreeName": "wt-b2", "isArchived": True}))
++        assert desktop_index.leases(tmp_path) == {}
++
++    def test_a_window_without_a_registry_gets_one(self, manager, index, stock, tmp_path):
++        data_dir = self._open(manager, "2")
++        (index / "uuid-1" / "org-1" / "local_s.json").write_text(
++            json.dumps({"sessionId": "local_s", "worktreeName": "wt-a"})
++        )
++        entry = self._worktree(tmp_path, "wt-a", "local_s")
++        self._registry(stock, {"wt-a": entry}, originPins={"k": 1})
++        made = data_dir / desktop_index.WORKTREE_REGISTRY
++        with patch.object(desktop, "running_pids", return_value=[7]):
++            manager.sync_session_index()
++        assert json.loads(made.read_text()) == {"schemaVersion": 2, "worktrees": {"wt-a": entry}}
++        assert b"\r" not in made.read_bytes()
++        before = made.read_text()
++        manager.sync_session_index()
++        assert made.read_text() == before
++
++    def test_an_open_windows_registry_is_left_alone(self, manager, index, stock, tmp_path):
++        data_dir = self._open(manager, "2")
++        mine = self._registry(stock, {"wt-a": self._worktree(tmp_path, "wt-a", "local_s")})
++        theirs = self._registry(data_dir, {"wt-b": self._worktree(tmp_path, "wt-b", "local_t")})
++        before = theirs.read_text()
++        with patch.object(desktop, "running_pids", return_value=[7]):
++            manager.sync_session_index()
++        assert theirs.read_text() == before
++        assert set(json.loads(mine.read_text())["worktrees"]) == {"wt-a", "wt-b"}
++        manager.sync_session_index()
++        assert set(json.loads(theirs.read_text())["worktrees"]) == {"wt-a", "wt-b"}
++
++    def test_an_open_window_only_gains_the_notes_it_lacks(self, manager, index, stock):
++        data_dir = self._open(manager, "2")
++        notes = stock / desktop_index.SIDE_NOTES / "local_p"
++        notes.mkdir(parents=True)
++        (notes / "old.md").write_text("first")
++        os.utime(notes / "old.md", ns=(1, 1_000_000_000))
++        manager.sync_session_index()
++        (notes / "old.md").write_text("second")
++        os.utime(notes / "old.md", ns=(1, 2_000_000_000))
++        (notes / "new.md").write_text("new")
++        copies = data_dir / desktop_index.SIDE_NOTES / "local_p"
++        with patch.object(desktop, "running_pids", return_value=[7]):
++            manager.sync_session_index()
++        assert (copies / "new.md").read_text() == "new"
++        assert (copies / "old.md").read_text() == "first"
++        manager.sync_session_index()
++        assert (copies / "old.md").read_text() == "second"
++
++    def test_a_note_that_cannot_be_copied_does_not_stop_the_rest(self, manager, index, stock):
++        data_dir = self._open(manager, "2")
++        notes = stock / desktop_index.SIDE_NOTES
++        for session in ("local_p", "local_q"):
++            (notes / session).mkdir(parents=True)
++            (notes / session / "findings.md").write_text(session)
++        copies = data_dir / desktop_index.SIDE_NOTES
++        copies.mkdir()
++        (copies / "local_p").write_text("in the way of the directory")
++        manager.sync_session_index()
++        assert (copies / "local_q" / "findings.md").read_text() == "local_q"
++        assert (copies / "local_p").read_text() == "in the way of the directory"
 +
 +    def test_side_session_notes_reach_every_window(self, manager, index, stock):
 +        data_dir = self._open(manager, "2")

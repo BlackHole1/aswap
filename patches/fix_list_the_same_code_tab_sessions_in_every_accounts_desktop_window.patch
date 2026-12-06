@@ -7,22 +7,33 @@ Subject: fix: list the same Code tab sessions in every account's Desktop
 desktop.shareSessions linked the stock profile's claude-code-sessions into
 each account's profile, but the Code tab lists only
 claude-code-sessions/<account uuid>/<org uuid>/, so a second account still
-saw only its own sessions. Each account's <account>/<org> directory is now
-linked to one shared directory (the stock account's, followed through its
-own link so it stays put when the stock app signs in as someone else),
-after merging what the account already had: identical files dropped,
-archived-session lists unioned, other differing files kept in quarantine.
+saw only its own sessions. Linking those directories to one is no way out:
+Claude Desktop opens its session index directory with O_NOFOLLOW, so every
+save into a linked one fails with ENOTDIR. Each account keeps a real
+directory instead, and desktop_index copies session records between them:
+the newest copy of a record wins and a record deleted in one window is
+deleted from the rest. Opening a window and the menu bar's refresh run the
+sync.
+
+The app takes no lock a sync could share, so while a window is open its
+index only gains the records it lacks, by an exclusive create; replacing
+and deleting there wait for a sync that finds the window closed. A copy
+keeps the modification time of the version it copies, so the time it was
+made never outranks a later save.
 
 The app files a session under "No folder" only when its originCwd lies, as
-a string, under its own profile's scratch-workspaces, so opening a window
-points the shared scratch sessions' originCwd at links in that profile to
-the unmoved folders. cwd stays as it was: the transcript is found by it.
+a string, under its own profile's scratch-workspaces, so each copy's
+originCwd points at a link in that window's profile to the unmoved folder.
+cwd stays as it was: the transcript is found by it.
 
 Links go through fsutil's link helpers, so Windows gets junctions, which
-need no privilege, instead of being left private.
+need no privilege, instead of being left private. A profile's own
+archived-session list is unioned into the shared one when it is merged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/src/claude_swap/cli.py b/src/claude_swap/cli.py
-index 18d03899c67a928bbf9fb13cf1f359d412e7b59c..e8acefde6583a9fd18d60ec03a375903a563df4d 100644
+index 5f9d8eaf588d956569bd7b79698754de5abbb559..3631df2a34652fceb0103875eacf86ee18efb247 100644
 --- a/src/claude_swap/cli.py
 +++ b/src/claude_swap/cli.py
 @@ -460,8 +460,8 @@ def _desktop_command(argv: list[str]) -> None:
@@ -37,29 +48,28 @@ index 18d03899c67a928bbf9fb13cf1f359d412e7b59c..e8acefde6583a9fd18d60ec03a375903
              "settings, SSH connections and, on macOS, environment variables) "
              "with a copy of another account's, named by --from or the "
 diff --git a/src/claude_swap/desktop.py b/src/claude_swap/desktop.py
-index 47db4e06a4f26aa163dbb6700a2e7ba9fbdc56be..1b7add78bba827d8572fcb7217a4b877f76b81a6 100644
+index 1259c1e548152c24128dd50a9b692e74fbc997fe..10bdca93778d2bb066526fcd593239c9b05d154e 100644
 --- a/src/claude_swap/desktop.py
 +++ b/src/claude_swap/desktop.py
-@@ -21,7 +21,14 @@ fresh profile shows none of the sessions the stock install already has.
+@@ -21,7 +21,11 @@ fresh profile shows none of the sessions the stock install already has.
  Those directories are keyed by account UUID one level down, so every
  profile can share the stock install's copies: ``desktop.shareSessions``
  (default on) links them into the profile, merging anything the profile
 -accumulated on its own first.
 +accumulated on its own first. The Code tab lists only
-+``claude-code-sessions/<account uuid>/<org uuid>/``, so each account's
-+directory there is in turn linked to one shared directory (the stock
-+account's), and every window lists the same sessions. The app files a
-+session under "No folder" only when its ``originCwd`` lies, as a string,
-+under its own ``<profile>/scratch-workspaces/``, so opening a window moves
-+the shared sessions' scratch ``originCwd`` under that profile, through a
-+link to the unmoved folder (``_claim_scratch_sessions``).
++``claude-code-sessions/<account uuid>/<org uuid>/`` and saves into it only
++when it is a real directory, so each account keeps its own and
++``desktop_index`` copies session records between them, filing each copy's
++"No folder" sessions under that window's own ``scratch-workspaces``.
  
  The Code tab's environments are per account too, but live inside the
  profile's ``localStorage`` under the account's UUID, where no link reaches
-@@ -44,6 +51,14 @@ from pathlib import Path
+@@ -44,7 +48,15 @@ from dataclasses import dataclass
+ from pathlib import Path
  from typing import TYPE_CHECKING
  
- from claude_swap.exceptions import AccountNotFoundError, ConfigError, SessionError
+-from claude_swap.exceptions import AccountNotFoundError, ConfigError, SessionError
++from claude_swap.exceptions import AccountNotFoundError, ConfigError, LockError, SessionError
 +from claude_swap.fsutil import (
 +    atomic_write_text,
 +    can_junction,
@@ -71,18 +81,20 @@ index 47db4e06a4f26aa163dbb6700a2e7ba9fbdc56be..1b7add78bba827d8572fcb7217a4b877
  from claude_swap.models import Platform
  from claude_swap.printer import accent, bold_accent, dimmed, error, muted, warning
  from claude_swap.session import QUARANTINE_DIRNAME, slugify_email
-@@ -136,8 +151,9 @@ def default_user_data_dir(platform: Platform | None = None) -> Path:
+@@ -137,8 +149,11 @@ def default_user_data_dir(platform: Platform | None = None) -> Path:
  # serves every profile and each window still only sees its own account:
  # the Code tab's local session index, local agent-mode state (scheduled
  # tasks, rpm) and the Spaces link keys.
 +SESSION_INDEX = "claude-code-sessions"
++# What the last session index sync saw, under the profiles directory.
++SESSION_SYNC_STATE = ".session-index.json"
  SHARED_STATE_ITEMS: tuple[str, ...] = (
 -    "claude-code-sessions",
 +    SESSION_INDEX,
      "local-agent-mode-sessions",
      "spaces-present",
  )
-@@ -572,7 +588,7 @@ class DesktopManager:
+@@ -599,7 +614,7 @@ class DesktopManager:
                  continue
              first_time = not data_dir.is_dir()
              self._mkdir_private(data_dir)
@@ -91,7 +103,7 @@ index 47db4e06a4f26aa163dbb6700a2e7ba9fbdc56be..1b7add78bba827d8572fcb7217a4b877
              try:
                  launch(app, data_dir, self.platform)
              except SessionError as exc:
-@@ -653,80 +669,234 @@ class DesktopManager:
+@@ -716,80 +731,175 @@ class DesktopManager:
  
      # -- shared state ------------------------------------------------------
  
@@ -99,9 +111,8 @@ index 47db4e06a4f26aa163dbb6700a2e7ba9fbdc56be..1b7add78bba827d8572fcb7217a4b877
 +    def sync_shared_state(self, data_dir: Path, number: str | None = None) -> None:
          """Link (or unlink) the stock profile's per-account state into
 -        ``data_dir`` according to ``desktop.shareSessions``.
-+        ``data_dir`` according to ``desktop.shareSessions``, then the
-+        account ``number``'s session index to the shared one
-+        (``_share_session_index``).
++        ``data_dir`` according to ``desktop.shareSessions``, then sync every
++        account's session index (``sync_session_index``).
  
          Only called while no window uses ``data_dir``: merging moves files
          out from under a running app. With sharing on, a real directory the
@@ -177,119 +188,12 @@ index 47db4e06a4f26aa163dbb6700a2e7ba9fbdc56be..1b7add78bba827d8572fcb7217a4b877
 +                make_dir_link(src, dest)
              except OSError as exc:
                  print(dimmed(f"  not sharing {name}: {exc}"))
-+        if number is not None:
-+            self._share_session_index(stock / SESSION_INDEX, number, share)
-+            if share:
-+                self._claim_scratch_sessions(data_dir, stock, number)
-+
-+    def _claim_scratch_sessions(self, data_dir: Path, stock: Path, number: str) -> None:
-+        """File the shared sessions another profile made in "No folder"
-+        under "No folder" in ``data_dir``'s window too.
-+
-+        Claude Desktop 7.37095 sets ``isScratchWorkspace`` when
-+        ``path.relative(<userData>/scratch-workspaces, originCwd)`` stays
-+        inside, with no symlink resolved, so only the window that made a
-+        scratch folder sees it as one. For each session whose ``originCwd``
-+        lies under another profile's ``scratch-workspaces/<acct>/<org>/<dir>``
-+        this links ``<data_dir>/scratch-workspaces/<acct>/<org>/<dir>`` to
-+        the real folder and points ``originCwd`` at the link. ``cwd`` is
-+        left alone: the app finds the transcript under ``~/.claude/projects``
-+        by ``cwd`` as a string, and resumes and deletes the folder by it.
-+        The last window opened wins; another open window shows the folder
-+        name again after a reload.
-+        """
-+        root = self._index_dir(stock / SESSION_INDEX, number)
-+        if root is None or not root.is_dir():
-+            return
-+        own = data_dir / "scratch-workspaces"
-+        profiles = self.switcher.backup_dir / DESKTOP_DIRNAME
-+        others = [stock] + sorted(
-+            d for d in (profiles.iterdir() if profiles.is_dir() else [])
-+            if d.is_dir() and d != data_dir
-+        )
-+        prefixes = [str(d / "scratch-workspaces") + os.sep for d in others]
-+        claimed = 0
-+        for path in sorted(root.glob("local_*.json")):
-+            try:
-+                raw = path.read_text(encoding="utf-8")
-+                record = json.loads(raw)
-+            except (OSError, ValueError):
-+                continue
-+            # Rewrite only what round-trips byte for byte, so nothing else
-+            # in the app's file changes.
-+            if not isinstance(record, dict) or json.dumps(
-+                record, separators=(",", ":"), ensure_ascii=False
-+            ) != raw:
-+                continue
-+            origin = record.get("originCwd")
-+            if not isinstance(origin, str):
-+                continue
-+            prefix = next((p for p in prefixes if origin.startswith(p)), None)
-+            if prefix is None:
-+                continue
-+            parts = origin[len(prefix):].split(os.sep)
-+            if len(parts) < 3 or not all(parts[:3]):
-+                continue
-+            real = os.path.realpath(os.path.join(prefix, *parts[:3]))
-+            if not os.path.isdir(real):
-+                continue
-+            link = own.joinpath(*parts[:3])
-+            try:
-+                if is_link(link) or link.exists():
-+                    if os.path.realpath(link) != real:
-+                        continue
-+                else:
-+                    self._mkdir_private(link.parent)
-+                    make_dir_link(real, link)
-+                record["originCwd"] = str(own.joinpath(*parts))
-+                atomic_write_text(
-+                    path, json.dumps(record, separators=(",", ":"), ensure_ascii=False),
-+                )
-+            except OSError as exc:
-+                print(dimmed(f"  not filing {path.name} under No folder: {exc}"))
-+                continue
-+            claimed += 1
-+        if claimed:
-+            print(dimmed(f"  {claimed} No folder session(s) filed under No folder here"))
-+
-+    def _share_session_index(self, root: Path, number: str, share: bool) -> None:
-+        """Link account ``number``'s directory in the session index ``root``
-+        to the one every account shares, or unlink it with sharing off.
-+
-+        The Code tab lists ``<root>/<account uuid>/<org uuid>/local_*.json``
-+        for the signed-in account only, so a shared ``root`` alone still
-+        shows each account just its own sessions. The shared directory is
-+        the stock account's, followed through its own link, so it stays put
-+        when the stock app signs in as another account. Never touched while
-+        the stock app runs as ``number``: that account is the shared one
-+        then, and nothing moves.
-+        """
-+        own = self._index_dir(root, number)
-+        if own is None:
-+            return
-+        if not share:
-+            if is_link(own):
++        if share:
++            self.sync_session_index()
++        elif number is not None:
++            own = self._index_dir(stock / SESSION_INDEX, number)
++            if own is not None and is_link(own):
 +                remove_link(own)
-+            return
-+        shared = self._shared_index_dir(root)
-+        if shared is None:
-+            return
-+        if is_link(own):
-+            if link_points_at(own, shared):
-+                return
-+            remove_link(own)
-+        elif own.is_dir():
-+            if os.path.realpath(own) == os.path.realpath(shared):
-+                return
-+            label = f"desktop-index-{number}"
-+            if not self._merge_aside(shared, own, label, SESSION_INDEX):
-+                return
-+            print(dimmed(f"  merged account {number}'s sessions into {shared}"))
-+        try:
-+            self._mkdir_private(own.parent)
-+            make_dir_link(shared, own)
-+        except OSError as exc:
-+            print(dimmed(f"  not sharing account {number}'s sessions: {exc}"))
 +
 +    def _index_dir(self, root: Path, number: str) -> Path | None:
 +        """``<root>/<account uuid>/<org uuid>`` for a stored account: the
@@ -311,26 +215,77 @@ index 47db4e06a4f26aa163dbb6700a2e7ba9fbdc56be..1b7add78bba827d8572fcb7217a4b877
 +            org = orgs[0]
 +        return root / account / org
 +
-+    def _shared_index_dir(self, root: Path) -> Path | None:
-+        """The directory every account's session index links to: the stock
-+        profile's account's, else the lowest-numbered stored account's,
-+        resolved through its own link."""
-+        data = self.switcher._get_sequence_data() or {}
-+        accounts = data.get("accounts", {})
-+        stock = stock_account_uuid(root.parent)
-+        numbers = sorted(accounts, key=lambda n: int(n) if n.isdigit() else 0)
-+        numbers.sort(key=lambda n: accounts[n].get("uuid") != stock)
-+        for number in numbers:
-+            first = self._index_dir(root, number)
-+            if first is None:
-+                continue
-+            shared = Path(os.path.realpath(first))
-+            self._mkdir_private(shared)
-+            return shared
-+        return None
++    def sync_session_index(self) -> int:
++        """Copy Code tab session records between every account's index so
++        each window lists the same sessions (``desktop_index.sync``).
++
++        Covers the account the stock app is signed in as and every account
++        whose profile exists; returns how many files changed. Does nothing
++        with ``desktop.shareSessions`` off.
++        """
++        from claude_swap import desktop_index
++        from claude_swap.settings import load_desktop_settings
  
 -    @staticmethod
 -    def _points_at(link: Path, target: Path) -> bool:
++        if not load_desktop_settings(self.switcher.backup_dir).share_sessions:
++            return 0
++        stock = default_user_data_dir(self.platform)
++        root = stock / SESSION_INDEX
++        signed_in = stock_account_uuid(stock)
++        accounts = (self.switcher._get_sequence_data() or {}).get("accounts", {})
++        dirs = []
++        for number, record in sorted(accounts.items()):
++            path = self._index_dir(root, number)
++            if path is None:
++                continue
++            own = self.data_dir(number, record.get("email", ""))
++            if record.get("uuid") == signed_in:
++                profile = stock
++            elif own.is_dir():
++                profile = own
++            else:
++                continue
++            dirs.append((path, profile, own))
++        if len(dirs) < 2:
++            return 0
++        profiles = self.switcher.backup_dir / DESKTOP_DIRNAME
++        windows = [stock] + sorted(
++            d for d in (profiles.iterdir() if profiles.is_dir() else []) if d.is_dir()
++        )
++        live = {w: self._window_open(w, stock) for w in windows}
+         try:
+-            return Path(os.readlink(link)) == target
+-        except OSError:
++            # The stock app and the account's own window both save into
++            # the index of the account they are signed in as.
++            return desktop_index.sync(
++                [
++                    desktop_index.IndexDir(path, profile, live[profile] or live.get(own, False))
++                    for path, profile, own in dirs
++                ],
++                [w / desktop_index.SCRATCH for w in windows],
++                profiles / SESSION_SYNC_STATE,
++            )
++        except (OSError, LockError) as exc:
++            print(dimmed(f"  not syncing Code tab sessions: {exc}"))
++            return 0
++
++    def _window_open(self, window: Path, stock: Path) -> bool:
++        """Is a window open on the profile ``window``? The session sync
++        only adds files to an open window's profile. A process listing that
++        failed, an app that cannot be found and the stock profile on Windows
++        (``stock_instance_running`` cannot see it there) all read as open,
++        which costs a late copy and never a lost save."""
++        try:
++            if window != stock:
++                return bool(running_pids(window, self.platform, strict=True))
++            if self.platform == Platform.WINDOWS:
++                return True
++            return stock_instance_running(self.app(), self.platform)
++        except (ConfigError, SessionError):
++            return True
++
 +    def _merge_aside(self, src: Path, dest: Path, label: str, name: str) -> bool:
 +        """``_merge_into`` with differing files kept under a fresh run
 +        directory in quarantine; False (and said so) when it failed."""
@@ -338,9 +293,7 @@ index 47db4e06a4f26aa163dbb6700a2e7ba9fbdc56be..1b7add78bba827d8572fcb7217a4b877
 +        # same second never share a directory.
 +        run = f"{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
 +        conflicts = self.switcher.backup_dir / QUARANTINE_DIRNAME / label / run
-         try:
--            return Path(os.readlink(link)) == target
--        except OSError:
++        try:
 +            set_aside = self._merge_into(src, dest, conflicts)
 +        except OSError as exc:
 +            print(dimmed(f"  not sharing {name}: merging {dest} failed ({exc})"))
@@ -365,7 +318,7 @@ index 47db4e06a4f26aa163dbb6700a2e7ba9fbdc56be..1b7add78bba827d8572fcb7217a4b877
          never overwritten and the profile's copy is never lost. ``dest`` is
          removed once empty; an OSError propagates and leaves the remaining
          files in place for the next try. Returns how many files were set
-@@ -742,13 +912,16 @@ class DesktopManager:
+@@ -805,13 +915,16 @@ class DesktopManager:
          for path in sorted(dest.rglob("*"), reverse=True):
              rel = path.relative_to(dest)
              target = src / rel
@@ -383,7 +336,7 @@ index 47db4e06a4f26aa163dbb6700a2e7ba9fbdc56be..1b7add78bba827d8572fcb7217a4b877
                  target = conflicts / dest.name / rel
                  set_aside += 1
              cls._mkdir_private(target.parent)
-@@ -756,6 +929,29 @@ class DesktopManager:
+@@ -819,6 +932,29 @@ class DesktopManager:
          dest.rmdir()
          return set_aside
  
@@ -413,6 +366,367 @@ index 47db4e06a4f26aa163dbb6700a2e7ba9fbdc56be..1b7add78bba827d8572fcb7217a4b877
      # -- lifecycle hooks used by the switcher ------------------------------
  
      def ensure_closed(self, account_num: str, email: str, action: str) -> None:
+diff --git a/src/claude_swap/desktop_index.py b/src/claude_swap/desktop_index.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..089c4ac464afd4ef3bcb8741a458700dd95d4471
+--- /dev/null
++++ b/src/claude_swap/desktop_index.py
+@@ -0,0 +1,341 @@
++"""Keep every account's Code tab session index in step.
++
++Claude Desktop lists ``claude-code-sessions/<account uuid>/<org uuid>/``
++for the signed-in account only, and refuses to save into that directory
++when it is a link: it opens it with ``O_NOFOLLOW`` (Desktop 7.37095), so a
++linked directory fails every save with ``ENOTDIR``. Each account therefore
++keeps a real directory, and ``sync`` copies session records between them:
++the newest copy of each ``local_*.json`` wins, a record deleted from one
++directory is deleted from the rest, and every copy gets its ``originCwd``
++filed under its own window's "No folder" (``claim_origin``).
++
++A window reads the index only at start, so a copy lands in another window
++the next time that window opens.
++
++The app takes no lock a sync could share, so a file it may be saving is
++never replaced or removed. While a window is open (``live``) its files only
++gain what is missing, by an exclusive create that cannot land on a save;
++replacing and deleting there wait for a sync that finds the window closed.
++A copy keeps the modification time of the version it copies, so the time
++it was made never outranks a later save.
++"""
++
++from __future__ import annotations
++
++import contextlib
++import json
++import os
++import tempfile
++import time
++from dataclasses import dataclass
++from pathlib import Path
++
++from claude_swap.fsutil import (
++    atomic_write_text,
++    is_link,
++    make_dir_link,
++    remove_link,
++    replace_with_retry,
++)
++from claude_swap.locking import FileLock
++
++RECORD_PREFIX = "local_"
++RECORD_SUFFIX = ".json"
++# The app's hint of which records are archived; it rebuilds a missing one.
++ARCHIVED_HINT = "archived-sessions.idx"
++SCRATCH = "scratch-workspaces"
++
++
++@dataclass(frozen=True)
++class IndexDir:
++    """An account's session index, the profile whose window lists it, and
++    whether that window is open."""
++
++    path: Path
++    profile: Path
++    live: bool = False
++
++
++def _dump(record: dict) -> str:
++    return json.dumps(record, separators=(",", ":"), ensure_ascii=False)
++
++
++def _parse(raw: str) -> dict | None:
++    """The record, only when it round-trips byte for byte, so a rewrite
++    changes nothing else in the app's file."""
++    try:
++        record = json.loads(raw)
++    except ValueError:
++        return None
++    if not isinstance(record, dict) or _dump(record) != raw:
++        return None
++    return record
++
++
++def claim_origin(origin: str, profile: Path, scratch_roots: list[Path]) -> str | None:
++    """``originCwd`` filed under ``profile``'s "No folder", or None to keep it.
++
++    The app files a session there only when ``originCwd`` lies, as a string,
++    under its own ``<profile>/scratch-workspaces/``. For a folder under
++    another profile's ``scratch-workspaces/<acct>/<org>/<dir>`` this links
++    ``<profile>/scratch-workspaces/<acct>/<org>/<dir>`` to the real folder
++    and returns the path through the link.
++    """
++    own = profile / SCRATCH
++    if origin.startswith(str(own) + os.sep):
++        return None
++    for root in scratch_roots:
++        prefix = str(root) + os.sep
++        if root == own or not origin.startswith(prefix):
++            continue
++        parts = origin[len(prefix):].split(os.sep)
++        if len(parts) < 3 or not all(parts[:3]):
++            return None
++        real = os.path.realpath(os.path.join(prefix, *parts[:3]))
++        if not os.path.isdir(real):
++            return None
++        link = own.joinpath(*parts[:3])
++        if is_link(link) or link.exists():
++            if os.path.realpath(link) != real:
++                return None
++        else:
++            link.parent.mkdir(parents=True, exist_ok=True)
++            make_dir_link(real, link)
++        return str(own.joinpath(*parts))
++    return None
++
++
++def _fingerprint(path: Path) -> tuple[str, int] | None:
++    """``mtime_ns:size`` and mtime of ``path``; None only when it is gone,
++    any other failure aborts the sync."""
++    try:
++        st = path.stat()
++    except FileNotFoundError:
++        return None
++    return f"{st.st_mtime_ns}:{st.st_size}", st.st_mtime_ns
++
++
++def _listing(path: Path) -> dict[str, tuple[str, int]]:
++    # Raises when unreadable: an empty listing would read as every record deleted.
++    found = {}
++    for name in os.listdir(path):
++        if name.startswith(RECORD_PREFIX) and name.endswith(RECORD_SUFFIX):
++            fp = _fingerprint(path / name)
++            if fp is not None:
++                found[name] = fp
++    return found
++
++
++def _read_as(path: Path, fingerprint: str) -> str | None:
++    """The text of ``path`` while it is still the version ``fingerprint``
++    names, else None."""
++    try:
++        # newline="": the app's line ends are copied as they are.
++        with open(path, encoding="utf-8", newline="") as f:
++            raw = f.read()
++    except (OSError, UnicodeDecodeError):
++        return None
++    fp = _fingerprint(path)
++    return raw if fp is not None and fp[0] == fingerprint else None
++
++
++def _stamp(st: os.stat_result) -> str:
++    return f"{st.st_mtime_ns}:{st.st_size}"
++
++
++def _drop(tmp: str) -> None:
++    """Remove the temp file a new record was linked from, so the record does
++    not stay a file with two names. Retried: on Windows a scanner can hold a
++    fresh file open for a few milliseconds."""
++    delay = 0.002
++    for _ in range(8):
++        try:
++            os.unlink(tmp)
++        except FileNotFoundError:
++            return
++        except OSError:
++            time.sleep(delay)
++            delay = min(delay * 2, 0.25)
++        else:
++            return
++
++
++def _install(tmp: str, target: Path, expected: str | None) -> bool:
++    """Move the finished ``tmp`` to ``target`` only while ``target`` is
++    still the version ``expected`` names (None: absent). False when it is
++    not; ``tmp`` is then left for the caller to remove.
++
++    An absent target is created through a hard link, which fails when the
++    name exists, so it never lands on a file made meanwhile. A filesystem
++    without hard links gets a check and a rename instead, as a replacement
++    always does. A save can still land between that check and the rename,
++    which is why callers replace only files no open window saves.
++    """
++    if expected is None:
++        try:
++            os.link(tmp, target)
++        except FileExistsError:
++            return False
++        except OSError:
++            if os.path.lexists(target):
++                return False
++        else:
++            _drop(tmp)
++            return True
++    else:
++        now = _fingerprint(target)
++        if now is None or now[0] != expected:
++            return False
++    replace_with_retry(tmp, target)
++    return True
++
++
++def _publish(
++    target: Path, text: str, expected: str | None, mtime_ns: int | None = None
++) -> str | None:
++    """Write ``text`` to ``target`` through a temp file and ``_install``,
++    dated ``mtime_ns`` when given. Returns the fingerprint written, or None
++    when it skipped or failed."""
++    tmp = None
++    try:
++        fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f"{target.name}.", suffix=".tmp")
++        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
++            f.write(text)
++            f.flush()
++            os.fsync(f.fileno())
++        if mtime_ns is not None:
++            os.utime(tmp, ns=(mtime_ns, mtime_ns))
++        # Read back: a filesystem may round the time it was given.
++        written = _stamp(os.stat(tmp))
++        if _install(tmp, target, expected):
++            return written
++    except OSError:
++        pass
++    if tmp is not None:
++        with contextlib.suppress(OSError):
++            os.unlink(tmp)
++    return None
++
++
++def ensure_real_dir(path: Path) -> None:
++    """Make ``path`` a real directory, replacing a link an earlier release
++    put there; what the link led to stays where it is and syncs back in."""
++    if is_link(path):
++        remove_link(path)
++    path.mkdir(parents=True, exist_ok=True)
++    if os.name != "nt":
++        os.chmod(path, 0o700)
++
++
++def sync(dirs: list[IndexDir], scratch_roots: list[Path], state_file: Path) -> int:
++    """Bring every directory in ``dirs`` to the same set of records;
++    returns how many files it wrote or removed. Raises OSError, changing
++    nothing, when a directory cannot be listed.
++
++    ``state_file`` remembers, per directory, the version of each record the
++    last sync read or wrote. That tells a record deleted in one window from
++    one new to another, and lets an unchanged record skip being read. A
++    record whose copies did not all land keeps its previous entry, so the
++    next sync retries it: one a ``live`` directory holds in another version,
++    or still holds after a delete, waits there for its window to close.
++    """
++    with FileLock(state_file.with_suffix(".lock")):
++        try:
++            state = json.loads(state_file.read_text(encoding="utf-8"))
++        except (OSError, ValueError):
++            state = {}
++        seen: dict[str, dict[str, str]] = state.get("dirs", {}) if isinstance(state, dict) else {}
++        for d in dirs:
++            ensure_real_dir(d.path)
++        now = {str(d.path): _listing(d.path) for d in dirs}
++        synced = {key: dict(seen.get(key, {})) for key in now}
++        changes = 0
++        touched: set[str] = set()
++
++        deleted = {
++            name
++            for key, before in seen.items() if key in now
++            for name in before if name not in now[key]
++        }
++        pending: set[str] = set()
++        for name in deleted:
++            gone = [key for key in now if name not in now[key]]
++            for d in dirs:
++                key = str(d.path)
++                fp = now[key].get(name)
++                # A copy saved since the last sync outlives the delete.
++                if fp is None or seen.get(key, {}).get(name) != fp[0]:
++                    continue
++                if d.live or _fingerprint(d.path / name) != fp:
++                    pending.add(name)
++                    continue
++                try:
++                    (d.path / name).unlink()
++                except OSError:
++                    pending.add(name)
++                    continue
++                del now[key][name]
++                synced[key].pop(name, None)
++                touched.add(key)
++                changes += 1
++            if name not in pending:
++                for key in gone:
++                    synced[key].pop(name, None)
++
++        names = set().union(*(set(v) for v in now.values())) - pending
++        for name in sorted(names):
++            copies = {k: v[name] for k, v in now.items() if name in v}
++            if len(copies) == len(dirs) and all(
++                seen.get(k, {}).get(name) == fp[0] for k, fp in copies.items()
++            ):
++                continue
++            winner_key = max(copies, key=lambda k: copies[k][1])
++            # Nothing can land while every other copy sits in an open window.
++            if all(
++                d.live and str(d.path) in copies
++                for d in dirs if str(d.path) != winner_key
++            ):
++                continue
++            raw = _read_as(Path(winner_key) / name, copies[winner_key][0])
++            if raw is None:
++                continue
++            record = _parse(raw)
++            landed: dict[str, str] = {}
++            for d in dirs:
++                key = str(d.path)
++                target = d.path / name
++                text = raw
++                if record is not None and isinstance(record.get("originCwd"), str):
++                    try:
++                        origin = claim_origin(record["originCwd"], d.profile, scratch_roots)
++                    except OSError:
++                        origin = None
++                    if origin is not None:
++                        text = _dump({**record, "originCwd": origin})
++                expected = copies[key][0] if key in copies else None
++                if expected is not None:
++                    current = raw if key == winner_key else _read_as(target, expected)
++                    if current == text:
++                        landed[key] = expected
++                        continue
++                    if d.live:
++                        continue
++                fp = _publish(target, text, expected, copies[winner_key][1])
++                if fp is None:
++                    continue
++                landed[key] = fp
++                touched.add(key)
++                changes += 1
++            if len(landed) == len(dirs):
++                for key, fp in landed.items():
++                    synced[key][name] = fp
++
++        # An open window keeps its hint: it rewrites it from memory, and a
++        # record the hint does not name is read in full at the next start.
++        closed = {str(d.path) for d in dirs if not d.live}
++        for key in touched & closed:
++            with contextlib.suppress(OSError):
++                (Path(key) / ARCHIVED_HINT).unlink()
++        atomic_write_text(state_file, json.dumps({"dirs": synced}))
++        return changes
++
+diff --git a/src/claude_swap/menubar.py b/src/claude_swap/menubar.py
+index 129657e26daed27582910b2ab53b9a54f271c2eb..9be160ba1b92fb40fd70898fa9ed175cb6f725db 100644
+--- a/src/claude_swap/menubar.py
++++ b/src/claude_swap/menubar.py
+@@ -964,6 +964,9 @@ def run(switcher) -> int:
+                 self._log_usage(snap)
+                 try:
+                     self.desktop_profiles = self._desktop.profiles()
++                    # Windows open at login, not through cswap, still get the
++                    # sessions other windows saved.
++                    self._desktop.sync_session_index()
+                 except Exception:
+                     self.switcher._logger.debug("menubar desktop scan failed", exc_info=True)
+                 self.snapshot = snap
 diff --git a/src/claude_swap/settings.py b/src/claude_swap/settings.py
 index e59b5dd88518ec81c1ebb410ef6442e217e61886..c6841c4e1a2fed3e068ebb96e38417b8bbfe64ec 100644
 --- a/src/claude_swap/settings.py
@@ -429,7 +743,7 @@ index e59b5dd88518ec81c1ebb410ef6442e217e61886..c6841c4e1a2fed3e068ebb96e38417b8
      tab environments ``cswap desktop --sync-envs`` copies when no ``--from``
      is given.
 diff --git a/tests/test_desktop.py b/tests/test_desktop.py
-index 9822723caf3bcbab6e4730001a3fa9bed739b176..c21eba2d94966cba126e3cb47b2fe8c923b2fc5b 100644
+index f7242978f25a5b8fa565eb408c980000c386577e..ffbb8db92d009a6bc6024a8c7a58d27211f5764e 100644
 --- a/tests/test_desktop.py
 +++ b/tests/test_desktop.py
 @@ -10,6 +10,7 @@ line. Nothing copies a login: the user signs in once per profile.
@@ -440,7 +754,48 @@ index 9822723caf3bcbab6e4730001a3fa9bed739b176..c21eba2d94966cba126e3cb47b2fe8c9
  import re
  import subprocess
  import sys
-@@ -472,25 +473,160 @@ class TestSharedState:
+@@ -18,9 +19,10 @@ from unittest.mock import MagicMock, patch
+ 
+ import pytest
+ 
+-from claude_swap import cli, desktop
++from claude_swap import cli, desktop, desktop_index
+ from claude_swap.desktop import DesktopManager, desktop_dir_for, find_app
+ from claude_swap.exceptions import ConfigError, SessionError
++from claude_swap.fsutil import is_link
+ from claude_swap.models import Platform
+ from claude_swap.settings import (
+     load_desktop_settings,
+@@ -459,7 +461,9 @@ class TestSharedState:
+     @pytest.fixture
+     def stock(self, tmp_path):
+         stock = tmp_path / "Application Support" / "Claude"
+-        with patch.object(desktop, "default_user_data_dir", return_value=stock):
++        with patch.object(desktop, "default_user_data_dir", return_value=stock), \
++             patch.object(desktop, "running_pids", return_value=[]), \
++             patch.object(desktop, "stock_instance_running", return_value=False):
+             yield stock
+ 
+     def test_fresh_profile_links_every_shared_item(self, manager, stock):
+@@ -468,7 +472,7 @@ class TestSharedState:
+         manager.sync_shared_state(data_dir)
+         for name in desktop.SHARED_STATE_ITEMS:
+             link = data_dir / name
+-            assert link.is_symlink() and link.resolve() == (stock / name).resolve()
++            assert is_link(link) and link.resolve() == (stock / name).resolve()
+             assert (stock / name).is_dir()
+ 
+     def test_profiles_own_copy_is_merged_then_linked(self, manager, stock, capsys):
+@@ -483,7 +487,7 @@ class TestSharedState:
+         (shared / "local_same.json").write_text("same")
+         (shared / "local_diff.json").write_text("stock version")
+         manager.sync_shared_state(data_dir)
+-        assert (data_dir / "claude-code-sessions").is_symlink()
++        assert is_link(data_dir / "claude-code-sessions")
+         assert (shared / "local_new.json").read_text() == "new"
+         assert (shared / "local_diff.json").read_text() == "stock version"
+         conflicts = manager.switcher.backup_dir / "history-conflicts"
+@@ -519,25 +523,355 @@ class TestSharedState:
          assert (data_dir / "spaces-present").is_dir()
          assert not (data_dir / "spaces-present").is_symlink()
  
@@ -494,70 +849,256 @@ index 9822723caf3bcbab6e4730001a3fa9bed739b176..c21eba2d94966cba126e3cb47b2fe8c9
 +        manager.sync_shared_state(data_dir, number)
 +        return data_dir
 +
-+    def test_every_account_lists_the_stock_accounts_sessions(self, manager, index):
-+        data_dir = self._open(manager, "2")
-+        own = index / "uuid-2" / "org-2"
-+        assert own.is_symlink() and own.resolve() == (index / "uuid-1" / "org-1").resolve()
-+        seen = data_dir / "claude-code-sessions" / "uuid-2" / "org-2" / "local_a.json"
-+        assert seen.read_text() == "a"
-+        (index / "uuid-2" / "org-2" / "local_b.json").write_text("b")
-+        assert (index / "uuid-1" / "org-1" / "local_b.json").read_text() == "b"
-+
-+    def test_an_accounts_own_sessions_are_merged_in_first(self, manager, index, capsys):
-+        own = index / "uuid-2" / "org-2"
-+        own.mkdir(parents=True)
-+        (own / "local_b.json").write_text("b")
-+        (own / "archived-sessions.idx").write_text('{"v":1,"archived":["local_b"]}')
-+        (own / "scheduled-tasks.json").write_text("account 2")
-+        shared = index / "uuid-1" / "org-1"
-+        (shared / "archived-sessions.idx").write_text('{"v":1,"archived":["local_x"]}')
-+        (shared / "scheduled-tasks.json").write_text("account 1")
-+        self._open(manager, "2")
-+        assert own.is_symlink()
-+        assert (shared / "local_b.json").read_text() == "b"
-+        archived = json.loads((shared / "archived-sessions.idx").read_text())
-+        assert archived == {"v": 1, "archived": ["local_b", "local_x"]}
-+        assert (shared / "scheduled-tasks.json").read_text() == "account 1"
-+        conflicts = manager.switcher.backup_dir / "history-conflicts"
-+        kept = list(conflicts.rglob("scheduled-tasks.json"))
-+        assert len(kept) == 1 and kept[0].read_text() == "account 2"
-+        assert "merged account 2's sessions" in _plain(capsys.readouterr().out)
-+
-+    def test_later_opens_leave_the_link_alone(self, manager, index, capsys):
-+        self._open(manager, "2")
-+        capsys.readouterr()
-+        self._open(manager, "2")
-+        self._open(manager, "1")
-+        assert (index / "uuid-2" / "org-2").is_symlink()
-+        assert not (index / "uuid-1" / "org-1").is_symlink()
-+        assert capsys.readouterr().out == ""
-+
-+    def test_the_shared_dir_stays_put_when_the_stock_app_switches(
-+        self, manager, stock, index
++    def test_every_account_keeps_a_real_index_listing_the_same_sessions(
++        self, manager, index
 +    ):
 +        self._open(manager, "2")
-+        (stock / "config.json").write_text(json.dumps({"lastKnownAccountUuid": "uuid-2"}))
++        own = index / "uuid-2" / "org-2"
++        assert own.is_dir() and not is_link(own)
++        assert (own / "local_a.json").read_text() == "a"
++        (own / "local_b.json").write_text("b")
 +        self._open(manager, "1")
++        assert (index / "uuid-1" / "org-1" / "local_b.json").read_text() == "b"
++
++    def test_a_linked_index_from_an_earlier_release_becomes_real(self, manager, index):
++        own = index / "uuid-2" / "org-2"
++        own.parent.mkdir(parents=True)
++        own.symlink_to(index / "uuid-1" / "org-1")
 +        self._open(manager, "2")
-+        assert not (index / "uuid-1" / "org-1").is_symlink()
++        assert not is_link(own)
++        assert (own / "local_a.json").read_text() == "a"
 +        assert (index / "uuid-1" / "org-1" / "local_a.json").read_text() == "a"
-+        assert (index / "uuid-2" / "org-2").resolve() == (
-+            index / "uuid-1" / "org-1"
-+        ).resolve()
++
++    def test_the_newest_copy_wins_and_drops_the_archived_hint(self, manager, index):
++        self._open(manager, "2")
++        one = index / "uuid-1" / "org-1"
++        two = index / "uuid-2" / "org-2"
++        (one / "local_a.json").write_text("old")
++        (two / "local_a.json").write_text("new")
++        (one / "archived-sessions.idx").write_text('{"v":1,"archived":[]}')
++        os.utime(one / "local_a.json", ns=(1, 1_000_000_000))
++        os.utime(two / "local_a.json", ns=(1, 2_000_000_000))
++        assert manager.sync_session_index() == 1
++        assert (one / "local_a.json").read_text() == "new"
++        assert not (one / "archived-sessions.idx").exists()
++        assert manager.sync_session_index() == 0
++
++    def test_a_session_deleted_in_one_window_goes_from_every_index(
++        self, manager, index
++    ):
++        self._open(manager, "2")
++        one = index / "uuid-1" / "org-1"
++        two = index / "uuid-2" / "org-2"
++        (two / "local_a.json").unlink()
++        manager.sync_session_index()
++        assert not (one / "local_a.json").exists()
++        (one / "local_c.json").write_text("c")
++        manager.sync_session_index()
++        (two / "local_c.json").unlink()
++        (one / "local_c.json").write_text("c, saved again")
++        manager.sync_session_index()
++        assert (two / "local_c.json").read_text() == "c, saved again"
++
++    def test_an_unreadable_index_stops_the_sync_instead_of_deleting(
++        self, manager, index
++    ):
++        self._open(manager, "2")
++        one = index / "uuid-1" / "org-1"
++        listdir = os.listdir
++
++        def refuse(path):
++            if Path(path) == index / "uuid-2" / "org-2":
++                raise PermissionError(13, "denied", str(path))
++            return listdir(path)
++
++        with patch.object(desktop_index.os, "listdir", side_effect=refuse):
++            assert manager.sync_session_index() == 0
++        assert (one / "local_a.json").read_text() == "a"
++
++    def test_a_copy_that_failed_is_retried_on_the_next_sync(self, manager, index):
++        self._open(manager, "2")
++        one = index / "uuid-1" / "org-1"
++        two = index / "uuid-2" / "org-2"
++        (one / "local_a.json").write_text("new")
++        os.utime(one / "local_a.json", ns=(1, 9_000_000_000_000_000_000))
++        with patch.object(desktop_index, "replace_with_retry", side_effect=OSError("busy")):
++            assert manager.sync_session_index() == 0
++        assert (two / "local_a.json").read_text() == "a"
++        assert manager.sync_session_index() == 1
++        assert (two / "local_a.json").read_text() == "new"
++
++    def test_a_save_made_during_the_sync_is_not_overwritten(self, manager, index):
++        self._open(manager, "2")
++        one = index / "uuid-1" / "org-1"
++        two = index / "uuid-2" / "org-2"
++        (one / "local_a.json").write_text("older")
++        os.utime(one / "local_a.json", ns=(1, 9_000_000_000_000_000_000))
++        read_as = desktop_index._read_as
++
++        def save_meanwhile(path, fingerprint):
++            text = read_as(path, fingerprint)
++            (two / "local_a.json").write_text("saved by the app")
++            return text
++
++        with patch.object(desktop_index, "_read_as", side_effect=save_meanwhile):
++            manager.sync_session_index()
++        assert (two / "local_a.json").read_text() == "saved by the app"
++
++    def test_a_copy_keeps_the_time_of_the_version_it_copies(self, manager, index):
++        """A copy dated when it was made would outrank a save the app made
++        after the sync read the source, and replace it on the next sync."""
++        self._open(manager, "2")
++        one = index / "uuid-1" / "org-1"
++        two = index / "uuid-2" / "org-2"
++        saved = 9_000_000_000_000_000_000
++        (one / "local_a.json").write_text("v1")
++        os.utime(one / "local_a.json", ns=(1, saved))
++        read_as = desktop_index._read_as
++
++        def save_after_the_read(path, fingerprint):
++            text = read_as(path, fingerprint)
++            if Path(path) == one / "local_a.json" and text == "v1":
++                (one / "local_a.json").write_text("v2, saved by the app")
++                os.utime(one / "local_a.json", ns=(1, saved + 1_000_000_000))
++            return text
++
++        with patch.object(desktop_index, "_read_as", side_effect=save_after_the_read):
++            manager.sync_session_index()
++        assert (two / "local_a.json").read_text() == "v1"
++        assert (two / "local_a.json").stat().st_mtime_ns == saved
++        manager.sync_session_index()
++        assert (one / "local_a.json").read_text() == "v2, saved by the app"
++        assert (two / "local_a.json").read_text() == "v2, saved by the app"
++
++    def test_an_open_window_only_gains_records_until_it_closes(self, manager, index):
++        self._open(manager, "2")
++        one = index / "uuid-1" / "org-1"
++        two = index / "uuid-2" / "org-2"
++        (two / "archived-sessions.idx").write_text('{"v":1,"archived":[]}')
++        (one / "local_a.json").write_text("newer")
++        os.utime(one / "local_a.json", ns=(1, 9_000_000_000_000_000_000))
++        (one / "local_b.json").write_text("b")
++        with patch.object(desktop, "running_pids", return_value=[7]):
++            assert manager.sync_session_index() == 1
++            assert manager.sync_session_index() == 0
++        assert (two / "local_b.json").read_text() == "b"
++        assert (two / "local_a.json").read_text() == "a"
++        assert (two / "archived-sessions.idx").exists()
++        assert manager.sync_session_index() == 1
++        assert (two / "local_a.json").read_text() == "newer"
++        assert not (two / "archived-sessions.idx").exists()
++
++    def test_a_delete_waits_for_an_open_window_to_close(self, manager, index):
++        self._open(manager, "2")
++        one = index / "uuid-1" / "org-1"
++        two = index / "uuid-2" / "org-2"
++        (one / "local_a.json").unlink()
++        with patch.object(desktop, "running_pids", return_value=[7]):
++            assert manager.sync_session_index() == 0
++        assert (two / "local_a.json").read_text() == "a"
++        assert not (one / "local_a.json").exists()
++        assert manager.sync_session_index() == 1
++        assert not (two / "local_a.json").exists()
++        assert not (one / "local_a.json").exists()
++
++    def test_the_stock_apps_index_is_open_while_the_stock_app_runs(self, manager, index):
++        self._open(manager, "2")
++        one = index / "uuid-1" / "org-1"
++        two = index / "uuid-2" / "org-2"
++        (two / "local_a.json").write_text("newer")
++        os.utime(two / "local_a.json", ns=(1, 9_000_000_000_000_000_000))
++        with patch.object(desktop, "stock_instance_running", return_value=True):
++            assert manager.sync_session_index() == 0
++        assert (one / "local_a.json").read_text() == "a"
++        assert manager.sync_session_index() == 1
++        assert (one / "local_a.json").read_text() == "newer"
++
++    def test_a_window_it_cannot_check_counts_as_open(self, manager, stock, tmp_path):
++        profile = tmp_path / "profile"
++        with patch.object(desktop, "running_pids", side_effect=SessionError("no pgrep")):
++            assert manager._window_open(profile, stock)
++        with patch.object(desktop, "running_pids", return_value=[]):
++            assert not manager._window_open(profile, stock)
++        manager.platform = Platform.WINDOWS
++        assert manager._window_open(stock, stock)
++
++    def test_a_save_made_before_the_delete_reaches_it_is_kept(self, manager, index):
++        self._open(manager, "2")
++        one = index / "uuid-1" / "org-1"
++        two = index / "uuid-2" / "org-2"
++        (two / "local_a.json").unlink()
++        listing = desktop_index._listing
++
++        saves = iter(["saved by the app"])
++
++        def save_after_listing(path):
++            found = listing(path)
++            if Path(path) == one:
++                for text in saves:
++                    (one / "local_a.json").write_text(text)
++            return found
++
++        with patch.object(desktop_index, "_listing", side_effect=save_after_listing):
++            manager.sync_session_index()
++        assert (one / "local_a.json").read_text() == "saved by the app"
++        manager.sync_session_index()
++        assert (two / "local_a.json").read_text() == "saved by the app"
++
++    def test_a_new_copy_never_lands_on_a_record_made_meanwhile(self, manager, index):
++        self._open(manager, "2")
++        one = index / "uuid-1" / "org-1"
++        two = index / "uuid-2" / "org-2"
++        (one / "local_b.json").write_text("b")
++        read_as = desktop_index._read_as
++
++        def create_meanwhile(path, fingerprint):
++            (two / "local_b.json").write_text("made by the app")
++            return read_as(path, fingerprint)
++
++        with patch.object(desktop_index, "_read_as", side_effect=create_meanwhile):
++            manager.sync_session_index()
++        assert (two / "local_b.json").read_text() == "made by the app"
++        assert sorted(p.name for p in two.iterdir()) == ["local_a.json", "local_b.json"]
++
++    def test_the_temp_file_of_a_new_record_is_removed_past_a_busy_moment(self, tmp_path):
++        tmp = tmp_path / "local_b.json.x.tmp"
++        tmp.write_text("b")
++        unlink = os.unlink
++        busy = iter([PermissionError(13, "in use")])
++
++        def unlink_when_free(path):
++            for exc in busy:
++                raise exc
++            unlink(path)
++
++        with patch.object(desktop_index.os, "unlink", side_effect=unlink_when_free), \
++             patch.object(desktop_index.time, "sleep"):
++            desktop_index._drop(str(tmp))
++        assert not tmp.exists()
++
++    def test_a_filesystem_without_hard_links_still_gets_new_records(self, manager, index):
++        self._open(manager, "2")
++        one = index / "uuid-1" / "org-1"
++        two = index / "uuid-2" / "org-2"
++        (one / "local_b.json").write_text("b")
++        with patch.object(desktop_index.os, "link", side_effect=OSError(1, "not permitted")):
++            assert manager.sync_session_index() == 1
++        assert (two / "local_b.json").read_text() == "b"
 +
 +    def test_the_only_org_dir_stands_in_for_an_unknown_org(self, manager, index):
 +        manager.switcher._get_sequence_data()["accounts"]["2"]["organizationUuid"] = ""
 +        (index / "uuid-2" / "personal").mkdir(parents=True)
 +        self._open(manager, "2")
-+        assert (index / "uuid-2" / "personal").is_symlink()
++        assert (index / "uuid-2" / "personal" / "local_a.json").read_text() == "a"
 +
-+    def test_sharing_off_unlinks_the_account_and_keeps_the_sessions(
-+        self, manager, index
-+    ):
-+        self._open(manager, "2")
++    def test_sharing_off_unlinks_an_old_link_and_stops_syncing(self, manager, index):
++        own = index / "uuid-2" / "org-2"
++        own.parent.mkdir(parents=True)
++        own.symlink_to(index / "uuid-1" / "org-1")
 +        set_setting(manager.switcher.backup_dir, "desktop.shareSessions", "false")
 +        self._open(manager, "2")
-+        assert not (index / "uuid-2" / "org-2").exists()
++        assert not own.exists()
++        assert manager.sync_session_index() == 0
 +        assert (index / "uuid-1" / "org-1" / "local_a.json").read_text() == "a"
 +
 +    def _scratch_session(self, index, sid, origin, *, compact=True):
@@ -567,42 +1108,51 @@ index 9822723caf3bcbab6e4730001a3fa9bed739b176..c21eba2d94966cba126e3cb47b2fe8c9
 +        path.write_text(text)
 +        return path
 +
-+    def test_another_profiles_scratch_session_is_filed_under_no_folder(
++    def test_every_window_files_a_scratch_session_under_its_own_no_folder(
 +        self, manager, stock, index
 +    ):
 +        real = stock / "scratch-workspaces" / "uuid-1" / "org-1" / "scratch-2026-11-11-7a0ddb"
 +        real.mkdir(parents=True)
 +        path = self._scratch_session(index, "local_s", real)
 +        data_dir = self._open(manager, "2")
-+        record = json.loads(path.read_text())
++        self._open(manager, "1")
++        assert json.loads(path.read_text())["originCwd"] == str(real)
++        copy = json.loads((index / "uuid-2" / "org-2" / "local_s.json").read_text())
 +        link = data_dir / "scratch-workspaces" / "uuid-1" / "org-1" / real.name
-+        assert record["originCwd"] == str(link)
-+        assert record["cwd"] == str(real)
-+        assert link.is_symlink() and link.resolve() == real.resolve()
++        assert copy["originCwd"] == str(link)
++        assert copy["cwd"] == str(real)
++        assert is_link(link) and link.resolve() == real.resolve()
++        assert manager.sync_session_index() == 0
 +
-+    def test_the_last_window_opened_wins_and_links_the_real_folder(
++    def test_a_session_saved_in_another_window_keeps_this_windows_folder(
 +        self, manager, stock, index
 +    ):
 +        real = stock / "scratch-workspaces" / "uuid-1" / "org-1" / "scratch-2026-11-11-7a0ddb"
 +        real.mkdir(parents=True)
 +        path = self._scratch_session(index, "local_s", real)
-+        one = self._open(manager, "1")
-+        two = self._open(manager, "2")
-+        origin = Path(json.loads(path.read_text())["originCwd"])
-+        assert origin.is_relative_to(two / "scratch-workspaces")
-+        assert os.readlink(origin) == str(real.resolve())
-+        assert (one / "scratch-workspaces" / "uuid-1" / "org-1" / real.name).is_symlink()
++        data_dir = self._open(manager, "2")
++        two = index / "uuid-2" / "org-2" / "local_s.json"
++        saved = json.loads(two.read_text())
++        saved["lastActivityAt"] = 2
++        two.write_text(json.dumps(saved, separators=(",", ":")))
++        os.utime(two, ns=(1, path.stat().st_mtime_ns + 1_000_000_000))
++        manager.sync_session_index()
++        back = json.loads(path.read_text())
++        assert back["lastActivityAt"] == 2 and back["originCwd"] == str(real)
++        assert str(data_dir) in json.loads(two.read_text())["originCwd"]
 +
-+    def test_sessions_it_cannot_claim_are_left_byte_for_byte(self, manager, stock, index):
++    def test_sessions_it_cannot_claim_are_copied_byte_for_byte(self, manager, stock, index):
 +        base = stock / "scratch-workspaces" / "uuid-1" / "org-1"
 +        kept = base / "scratch-2026-11-12-683815"
 +        kept.mkdir(parents=True)
 +        pretty = self._scratch_session(index, "local_pretty", kept, compact=False)
 +        gone = self._scratch_session(index, "local_gone", base / "scratch-2026-11-14-121fdc")
 +        folder = self._scratch_session(index, "local_repo", stock.parent / "repo")
-+        before = {p: p.read_text() for p in (pretty, gone, folder)}
++        before = {p.name: p.read_text() for p in (pretty, gone, folder)}
 +        self._open(manager, "2")
-+        assert {p: p.read_text() for p in before} == before
++        two = index / "uuid-2" / "org-2"
++        assert {n: (two / n).read_text() for n in before} == before
++        assert {p.name: p.read_text() for p in (pretty, gone, folder)} == before
 +
      def test_stock_profile_location_per_platform(self, tmp_path, monkeypatch):
          home = Path.home()
