@@ -54,7 +54,7 @@ index 5f9d8eaf588d956569bd7b79698754de5abbb559..569efc12bbc06d5c40e0c366602322e7
              "settings, SSH connections and, on macOS, environment variables) "
              "with a copy of another account's, named by --from or the "
 diff --git a/src/claude_swap/desktop.py b/src/claude_swap/desktop.py
-index 1259c1e548152c24128dd50a9b692e74fbc997fe..377140365488fe519e00a279e2001e14d4bf5343 100644
+index 1259c1e548152c24128dd50a9b692e74fbc997fe..d08090eef7d0b6deade862804d41ed922d7d1b9e 100644
 --- a/src/claude_swap/desktop.py
 +++ b/src/claude_swap/desktop.py
 @@ -21,7 +21,11 @@ fresh profile shows none of the sessions the stock install already has.
@@ -87,7 +87,7 @@ index 1259c1e548152c24128dd50a9b692e74fbc997fe..377140365488fe519e00a279e2001e14
  from claude_swap.models import Platform
  from claude_swap.printer import accent, bold_accent, dimmed, error, muted, warning
  from claude_swap.session import QUARANTINE_DIRNAME, slugify_email
-@@ -137,8 +149,11 @@ def default_user_data_dir(platform: Platform | None = None) -> Path:
+@@ -137,28 +149,45 @@ def default_user_data_dir(platform: Platform | None = None) -> Path:
  # serves every profile and each window still only sees its own account:
  # the Code tab's local session index, local agent-mode state (scheduled
  # tasks, rpm) and the Spaces link keys.
@@ -100,7 +100,30 @@ index 1259c1e548152c24128dd50a9b692e74fbc997fe..377140365488fe519e00a279e2001e14
      "local-agent-mode-sessions",
      "spaces-present",
  )
-@@ -156,9 +171,14 @@ def stock_account_uuid(stock_dir: Path) -> str | None:
+ 
+ 
+-def stock_account_uuid(stock_dir: Path) -> str | None:
++def stock_account_uuid(stock_dir: Path, *, strict: bool = False) -> str | None:
+     """The account the stock profile last signed in as, from its
+     ``config.json`` (``lastKnownAccountUuid``, the same UUID cswap stores
+-    for an account); None when unknown."""
++    for an account); None when unknown. With ``strict`` only a missing file
++    or a file that names no account reads as None: one that cannot be read
++    or parsed raises ``SessionError``, for a caller to whom not knowing is
++    not the same as no account."""
+     try:
+-        data = json.loads((stock_dir / "config.json").read_text(encoding="utf-8"))
+-    except (OSError, ValueError):
++        data = json.loads((stock_dir / "config.json").read_bytes().decode("utf-8"))
++    except FileNotFoundError:
++        return None
++    except (OSError, ValueError) as exc:
++        if strict:
++            raise SessionError(
++                f"Could not tell which account {stock_dir} is signed in as ({exc})."
++            ) from exc
+         return None
+     value = data.get("lastKnownAccountUuid") if isinstance(data, dict) else None
      return value if isinstance(value, str) and value else None
  
  
@@ -117,7 +140,7 @@ index 1259c1e548152c24128dd50a9b692e74fbc997fe..377140365488fe519e00a279e2001e14
  
      Only the main process counts. An instance on another profile also runs
      programs from inside the app that never carry the flag (the crash
-@@ -166,13 +186,19 @@ def stock_instance_running(app: Path, platform: Platform | None = None) -> bool:
+@@ -166,13 +195,19 @@ def stock_instance_running(app: Path, platform: Platform | None = None) -> bool:
      whoever else starts one (Chrome, for the app's native messaging host).
      """
      platform = platform or Platform.detect()
@@ -140,7 +163,7 @@ index 1259c1e548152c24128dd50a9b692e74fbc997fe..377140365488fe519e00a279e2001e14
          return False
      return any(
          _is_main_process(line, app) and USER_DATA_FLAG not in line
-@@ -599,7 +625,7 @@ class DesktopManager:
+@@ -599,7 +634,7 @@ class DesktopManager:
                  continue
              first_time = not data_dir.is_dir()
              self._mkdir_private(data_dir)
@@ -149,7 +172,7 @@ index 1259c1e548152c24128dd50a9b692e74fbc997fe..377140365488fe519e00a279e2001e14
              try:
                  launch(app, data_dir, self.platform)
              except SessionError as exc:
-@@ -716,80 +742,190 @@ class DesktopManager:
+@@ -716,80 +751,205 @@ class DesktopManager:
  
      # -- shared state ------------------------------------------------------
  
@@ -280,7 +303,11 @@ index 1259c1e548152c24128dd50a9b692e74fbc997fe..377140365488fe519e00a279e2001e14
 +            return 0
 +        stock = default_user_data_dir(self.platform)
 +        root = stock / SESSION_INDEX
-+        signed_in = stock_account_uuid(stock)
++        try:
++            signed_in = stock_account_uuid(stock, strict=True)
++            stock_known = True
++        except SessionError:
++            signed_in, stock_known = None, False
 +        accounts = (self.switcher._get_sequence_data() or {}).get("accounts", {})
 +        dirs = []
 +        for number, record in sorted(accounts.items()):
@@ -302,19 +329,23 @@ index 1259c1e548152c24128dd50a9b692e74fbc997fe..377140365488fe519e00a279e2001e14
 +            d for d in (profiles.iterdir() if profiles.is_dir() else []) if d.is_dir()
 +        )
 +        state = profiles / SESSION_SYNC_STATE
-         try:
--            return Path(os.readlink(link)) == target
--        except OSError:
++        try:
 +            # The lock is taken before the windows are looked at: what
 +            # another sync or ``open`` did while this one waited is then
 +            # already in what it reads.
 +            with desktop_index.lock(state):
 +                live = {w: self._window_open(w, stock) for w in windows}
 +                # The stock app and the account's own window both save into
-+                # the index of the account they are signed in as.
++                # the index of the account they are signed in as; with its
++                # account unknown the stock app may be saving into any of
++                # them.
++                anywhere = live[stock] and not stock_known
 +                return desktop_index.sync(
 +                    [
-+                        desktop_index.IndexDir(path, profile, live[profile] or live.get(own, False))
++                        desktop_index.IndexDir(
++                            path, profile,
++                            live[profile] or live.get(own, False) or anywhere,
++                        )
 +                        for path, profile, own in dirs
 +                    ],
 +                    [w / desktop_index.SCRATCH for w in windows],
@@ -336,7 +367,12 @@ index 1259c1e548152c24128dd50a9b692e74fbc997fe..377140365488fe519e00a279e2001e14
 +        try:
 +            if window != stock:
 +                return bool(running_pids(window, self.platform, strict=True))
-+            return stock_instance_running(self.app(), self.platform, strict=True)
++            # The stock app may run from its usual place while
++            # ``desktop.appPath`` names another copy.
++            apps = dict.fromkeys([self.app(), *default_app_candidates(self.platform)])
++            return any(
++                stock_instance_running(app, self.platform, strict=True) for app in apps
++            )
 +        except (ConfigError, SessionError):
 +            return True
 +
@@ -349,7 +385,9 @@ index 1259c1e548152c24128dd50a9b692e74fbc997fe..377140365488fe519e00a279e2001e14
 +        # same second never share a directory.
 +        run = f"{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
 +        conflicts = self.switcher.backup_dir / QUARANTINE_DIRNAME / label / run
-+        try:
+         try:
+-            return Path(os.readlink(link)) == target
+-        except OSError:
 +            set_aside = self._merge_into(src, dest, conflicts, union)
 +        except OSError as exc:
 +            print(dimmed(f"  not sharing {name}: merging {dest} failed ({exc})"))
@@ -380,7 +418,7 @@ index 1259c1e548152c24128dd50a9b692e74fbc997fe..377140365488fe519e00a279e2001e14
          never overwritten and the profile's copy is never lost. ``dest`` is
          removed once empty; an OSError propagates and leaves the remaining
          files in place for the next try. Returns how many files were set
-@@ -805,13 +941,16 @@ class DesktopManager:
+@@ -805,13 +965,16 @@ class DesktopManager:
          for path in sorted(dest.rglob("*"), reverse=True):
              rel = path.relative_to(dest)
              target = src / rel
@@ -398,7 +436,7 @@ index 1259c1e548152c24128dd50a9b692e74fbc997fe..377140365488fe519e00a279e2001e14
                  target = conflicts / dest.name / rel
                  set_aside += 1
              cls._mkdir_private(target.parent)
-@@ -819,6 +958,32 @@ class DesktopManager:
+@@ -819,6 +982,32 @@ class DesktopManager:
          dest.rmdir()
          return set_aside
  
@@ -433,10 +471,10 @@ index 1259c1e548152c24128dd50a9b692e74fbc997fe..377140365488fe519e00a279e2001e14
      def ensure_closed(self, account_num: str, email: str, action: str) -> None:
 diff --git a/src/claude_swap/desktop_index.py b/src/claude_swap/desktop_index.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..6d38a38e6b7b5e6aeead87433954e0b98703b6b7
+index 0000000000000000000000000000000000000000..38e518aa26d77cba8b55d1fac2e11d4b18fc62c7
 --- /dev/null
 +++ b/src/claude_swap/desktop_index.py
-@@ -0,0 +1,372 @@
+@@ -0,0 +1,383 @@
 +"""Keep every account's Code tab session index in step.
 +
 +Claude Desktop lists ``claude-code-sessions/<account uuid>/<org uuid>/``
@@ -672,21 +710,28 @@ index 0000000000000000000000000000000000000000..6d38a38e6b7b5e6aeead87433954e0b9
 +    return FileLock(state_file.with_suffix(".lock"))
 +
 +
-+def _load_state(state_file: Path) -> dict:
-+    """What the last sync stored. Empty when there is no file yet, and when
-+    the file does not parse: nothing else would ever rewrite it, and an
-+    empty history only brings back a record deleted since, it removes
-+    nothing. Any other failure to read it raises OSError, since the next
-+    read may succeed and a deletion must not be undone meanwhile."""
++def _load_state(state_file: Path) -> tuple[dict[str, dict[str, str]], set[str]]:
++    """What the last sync stored: per directory the version of each record,
++    and the records it left partial. Empty when there is no file yet, and
++    for whatever in the file is not in that shape: nothing else would ever
++    rewrite it, and an empty history only brings back a record deleted
++    since, it removes nothing. Any other failure to read it raises OSError,
++    since the next read may succeed and a deletion must not be undone
++    meanwhile."""
 +    try:
-+        raw = state_file.read_text(encoding="utf-8")
++        raw = state_file.read_bytes()
 +    except FileNotFoundError:
-+        return {}
++        return {}, set()
 +    try:
-+        state = json.loads(raw)
++        state = json.loads(raw.decode("utf-8"))
 +    except ValueError:
-+        return {}
-+    return state if isinstance(state, dict) else {}
++        return {}, set()
++    dirs = state.get("dirs") if isinstance(state, dict) else None
++    partial = state.get("partial") if isinstance(state, dict) else None
++    return (
++        {k: v for k, v in dirs.items() if isinstance(v, dict)} if isinstance(dirs, dict) else {},
++        {n for n in partial if isinstance(n, str)} if isinstance(partial, list) else set(),
++    )
 +
 +
 +def sync(dirs: list[IndexDir], scratch_roots: list[Path], state_file: Path) -> int:
@@ -703,12 +748,7 @@ index 0000000000000000000000000000000000000000..6d38a38e6b7b5e6aeead87433954e0b9
 +    directory holds in another version, or still holds after a delete,
 +    waits there for its window to close.
 +    """
-+    state = _load_state(state_file)
-+    seen: dict[str, dict[str, str]] = (
-+        state["dirs"] if isinstance(state.get("dirs"), dict) else {}
-+    )
-+    listed = state.get("partial")
-+    was_partial = {n for n in listed if isinstance(n, str)} if isinstance(listed, list) else set()
++    seen, was_partial = _load_state(state_file)
 +    for d in dirs:
 +        ensure_real_dir(d.path)
 +    now = {str(d.path): _listing(d.path) for d in dirs}
@@ -724,11 +764,20 @@ index 0000000000000000000000000000000000000000..6d38a38e6b7b5e6aeead87433954e0b9
 +    pending: set[str] = set()
 +    for name in deleted:
 +        gone = [key for key in now if name not in now[key]]
++        # A copy saved since the last sync outlives the delete and undoes
++        # it: the copies below then take that version, also where an open
++        # window still holds the one that was deleted.
++        if any(
++            name in now[key] and seen.get(key, {}).get(name) != now[key][name][0]
++            for key in now
++        ):
++            for key in gone:
++                synced[key].pop(name, None)
++            continue
 +        for d in dirs:
 +            key = str(d.path)
 +            fp = now[key].get(name)
-+            # A copy saved since the last sync outlives the delete.
-+            if fp is None or seen.get(key, {}).get(name) != fp[0]:
++            if fp is None:
 +                continue
 +            if d.live or _fingerprint(d.path / name) != fp:
 +                pending.add(name)
@@ -839,7 +888,7 @@ index e59b5dd88518ec81c1ebb410ef6442e217e61886..c6841c4e1a2fed3e068ebb96e38417b8
      tab environments ``cswap desktop --sync-envs`` copies when no ``--from``
      is given.
 diff --git a/tests/test_desktop.py b/tests/test_desktop.py
-index f7242978f25a5b8fa565eb408c980000c386577e..690eff3adc55ebbd93c9e5bd0d70f1eff7604528 100644
+index f7242978f25a5b8fa565eb408c980000c386577e..7bfd2aaf4a2c431363abc62b33ca3169567ee5b6 100644
 --- a/tests/test_desktop.py
 +++ b/tests/test_desktop.py
 @@ -10,6 +10,7 @@ line. Nothing copies a login: the user signs in once per profile.
@@ -947,7 +996,7 @@ index f7242978f25a5b8fa565eb408c980000c386577e..690eff3adc55ebbd93c9e5bd0d70f1ef
      def test_link_elsewhere_is_repointed(self, manager, stock, tmp_path):
          data_dir = manager.data_dir("1", "account1@example.com")
          data_dir.mkdir(parents=True)
-@@ -519,25 +565,487 @@ class TestSharedState:
+@@ -519,25 +565,575 @@ class TestSharedState:
          assert (data_dir / "spaces-present").is_dir()
          assert not (data_dir / "spaces-present").is_symlink()
  
@@ -1188,6 +1237,51 @@ index f7242978f25a5b8fa565eb408c980000c386577e..690eff3adc55ebbd93c9e5bd0d70f1ef
 +            assert manager._window_open(stock, stock)
 +            run.assert_not_called()
 +
++    def test_the_stock_app_counts_wherever_it_runs_from(self, manager, stock):
++        """``desktop.appPath`` may name another copy of the app while the
++        stock one runs from its usual place."""
++        usual = PurePosixPath("/Applications/Claude.app")
++        with patch.object(desktop, "stock_instance_running", _stock_instance_running), \
++             patch.object(manager, "app", return_value=PurePosixPath("/opt/Claude.app")), \
++             patch.object(desktop, "default_app_candidates", return_value=[usual]), \
++             patch.object(desktop.subprocess, "run") as run:
++            run.return_value = MagicMock(stdout=f"{usual}/Contents/MacOS/Claude\n", returncode=0)
++            assert manager._window_open(stock, stock)
++            run.return_value = MagicMock(stdout="/opt/Claude.app/Contents/MacOS/Claude\n", returncode=0)
++            assert manager._window_open(stock, stock)
++            run.return_value = MagicMock(stdout="", returncode=0)
++            assert not manager._window_open(stock, stock)
++
++    def test_an_unknown_stock_account_keeps_every_index_open_while_it_runs(
++        self, manager, index, stock
++    ):
++        """With its ``config.json`` unreadable the stock app may be saving
++        into any account's index, also one whose own window is closed."""
++        self._open(manager, "1")
++        self._open(manager, "2")
++        one = index / "uuid-1" / "org-1"
++        two = index / "uuid-2" / "org-2"
++        (one / "local_a.json").write_text("newer")
++        os.utime(one / "local_a.json", ns=(1, 9_000_000_000_000_000_000))
++        (stock / "config.json").write_text("{")
++        with patch.object(desktop, "stock_instance_running", return_value=True):
++            assert manager.sync_session_index() == 0
++        assert (two / "local_a.json").read_text() == "a"
++        assert manager.sync_session_index() == 1
++        assert (two / "local_a.json").read_text() == "newer"
++
++    def test_a_stock_app_signed_in_as_nobody_keeps_no_index_open(self, manager, index, stock):
++        self._open(manager, "1")
++        self._open(manager, "2")
++        one = index / "uuid-1" / "org-1"
++        two = index / "uuid-2" / "org-2"
++        (one / "local_a.json").write_text("newer")
++        os.utime(one / "local_a.json", ns=(1, 9_000_000_000_000_000_000))
++        (stock / "config.json").unlink()
++        with patch.object(desktop, "stock_instance_running", return_value=True):
++            assert manager.sync_session_index() == 1
++        assert (two / "local_a.json").read_text() == "newer"
++
 +    def _state(self, manager):
 +        return manager.switcher.backup_dir / "desktop" / desktop.SESSION_SYNC_STATE
 +
@@ -1268,6 +1362,49 @@ index f7242978f25a5b8fa565eb408c980000c386577e..690eff3adc55ebbd93c9e5bd0d70f1ef
 +        assert (c / "local_n.json").read_text() == "v1"
 +        assert self._sync([a, b, c], state) == 1
 +        assert not any((d / "local_n.json").exists() for d in (a, b, c))
++
++    def test_a_save_outlives_a_delete_past_an_open_windows_old_copy(self, tmp_path):
++        """The old copy an open window still holds must not keep the newer
++        save from reaching the window the session was deleted in."""
++        (a, b, c), state = self._three(tmp_path)
++        (a / "local_n.json").write_text("v1")
++        self._sync([a, b, c], state)
++        (a / "local_n.json").unlink()
++        (b / "local_n.json").write_text("v2")
++        os.utime(b / "local_n.json", ns=(1, 9_000_000_000_000_000_000))
++        assert self._sync([a, b, c], state, live=[c]) == 1
++        assert (a / "local_n.json").read_text() == "v2"
++        assert (c / "local_n.json").read_text() == "v1"
++        assert self._sync([a, b, c], state, live=[c]) == 0
++        assert self._sync([a, b, c], state) == 1
++        assert [(d / "local_n.json").read_text() for d in (a, b, c)] == ["v2"] * 3
++
++    @pytest.mark.parametrize("history", [
++        b"\xff\xfe not utf-8",
++        b"[]",
++        b'{"dirs": [], "partial": {}}',
++        b'{"dirs": {"KEY": null}, "partial": [3]}',
++    ])
++    def test_a_sync_history_in_another_shape_starts_over(self, tmp_path, history):
++        (a, b, c), state = self._three(tmp_path)
++        (a / "local_n.json").write_text("n")
++        state.write_bytes(history.replace(b"KEY", json.dumps(str(a)).strip('"').encode()))
++        assert self._sync([a, b, c], state) == 2
++        assert set(json.loads(state.read_text())["dirs"]) == {str(a), str(b), str(c)}
++
++    def test_a_directory_whose_history_is_unusable_is_read_as_new(self, tmp_path):
++        """Its copy then counts as saved since, which brings a deleted
++        record back and removes nothing."""
++        (a, b, c), state = self._three(tmp_path)
++        (a / "local_n.json").write_text("n")
++        self._sync([a, b, c], state)
++        stored = json.loads(state.read_text())
++        stored["dirs"][str(c)] = None
++        state.write_text(json.dumps(stored))
++        (a / "local_n.json").unlink()
++        assert self._sync([a, b, c], state) == 1
++        assert [(d / "local_n.json").read_text() for d in (a, b, c)] == ["n"] * 3
++        assert self._sync([a, b, c], state) == 0
 +
 +    def test_a_sync_history_it_cannot_read_stops_the_sync(self, manager, index):
 +        """With an empty history the copy another window still holds would
@@ -1441,7 +1578,7 @@ index f7242978f25a5b8fa565eb408c980000c386577e..690eff3adc55ebbd93c9e5bd0d70f1ef
      def test_stock_profile_location_per_platform(self, tmp_path, monkeypatch):
          home = Path.home()
          assert desktop.default_user_data_dir(Platform.MACOS) == (
-@@ -617,6 +1125,24 @@ class TestStockLoginGuard:
+@@ -617,6 +1213,24 @@ class TestStockLoginGuard:
              assert not desktop.stock_instance_running(app, Platform.MACOS)
          assert run.call_args.args[0][:2] == ["ps", "-axo"]
  
@@ -1466,3 +1603,20 @@ index f7242978f25a5b8fa565eb408c980000c386577e..690eff3adc55ebbd93c9e5bd0d70f1ef
      def test_stock_instance_ignores_what_another_profile_runs(self):
          # Everything a window on another profile leaves in the process
          # list without the flag, plus the host Chrome starts on its own.
+@@ -650,6 +1264,16 @@ class TestStockLoginGuard:
+                 run.return_value = MagicMock(stdout=others + stock)
+                 assert desktop.stock_instance_running(app, Platform.LINUX)
+ 
++    def test_strict_stock_uuid_tells_unreadable_from_no_account(self, tmp_path):
++        assert desktop.stock_account_uuid(tmp_path, strict=True) is None
++        (tmp_path / "config.json").write_text("{}")
++        assert desktop.stock_account_uuid(tmp_path, strict=True) is None
++        for raw in (b"{", b"\xff"):
++            (tmp_path / "config.json").write_bytes(raw)
++            assert desktop.stock_account_uuid(tmp_path) is None
++            with pytest.raises(SessionError):
++                desktop.stock_account_uuid(tmp_path, strict=True)
++
+     def test_stock_uuid_reads_config_json(self, tmp_path):
+         assert desktop.stock_account_uuid(tmp_path) is None
+         (tmp_path / "config.json").write_text("not json")

@@ -20,10 +20,10 @@ again before the registries, since syncing the records can take a while.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/src/claude_swap/desktop.py b/src/claude_swap/desktop.py
-index 377140365488fe519e00a279e2001e14d4bf5343..8a06b51923c61eeae3de9bfa98a6f3a07c9f9f4a 100644
+index d08090eef7d0b6deade862804d41ed922d7d1b9e..bf9b7d5a21c58ecd60302909e43d646b2e5443c9 100644
 --- a/src/claude_swap/desktop.py
 +++ b/src/claude_swap/desktop.py
-@@ -821,7 +821,9 @@ class DesktopManager:
+@@ -830,7 +830,9 @@ class DesktopManager:
  
      def sync_session_index(self) -> int:
          """Copy Code tab session records between every account's index so
@@ -34,7 +34,7 @@ index 377140365488fe519e00a279e2001e14d4bf5343..8a06b51923c61eeae3de9bfa98a6f3a0
  
          Covers the account the stock app is signed in as and every account
          whose profile exists; returns how many files changed. Does nothing
-@@ -849,32 +851,54 @@ class DesktopManager:
+@@ -862,38 +864,56 @@ class DesktopManager:
              else:
                  continue
              dirs.append((path, profile, own))
@@ -62,10 +62,16 @@ index 377140365488fe519e00a279e2001e14d4bf5343..8a06b51923c61eeae3de9bfa98a6f3a0
              with desktop_index.lock(state):
 -                live = {w: self._window_open(w, stock) for w in windows}
 -                # The stock app and the account's own window both save into
--                # the index of the account they are signed in as.
+-                # the index of the account they are signed in as; with its
+-                # account unknown the stock app may be saving into any of
+-                # them.
+-                anywhere = live[stock] and not stock_known
 -                return desktop_index.sync(
 -                    [
--                        desktop_index.IndexDir(path, profile, live[profile] or live.get(own, False))
+-                        desktop_index.IndexDir(
+-                            path, profile,
+-                            live[profile] or live.get(own, False) or anywhere,
+-                        )
 -                        for path, profile, own in dirs
 -                    ],
 -                    [w / desktop_index.SCRATCH for w in windows],
@@ -74,19 +80,21 @@ index 377140365488fe519e00a279e2001e14d4bf5343..8a06b51923c61eeae3de9bfa98a6f3a0
 +                if len(dirs) >= 2:
 +                    scratch = [w / desktop_index.SCRATCH for w in windows]
 +                    # The stock app and the account's own window both save
-+                    # into the index of the account they are signed in as.
++                    # into the index of the account they are signed in as;
++                    # with its account unknown the stock app may be saving
++                    # into any of them.
++                    anywhere = live[stock] and not stock_known
 +                    changes += desktop_index.sync(
 +                        [
 +                            desktop_index.IndexDir(
-+                                path, profile, live[profile] or live.get(own, False)
++                                path, profile,
++                                live[profile] or live.get(own, False) or anywhere,
 +                            )
 +                            for path, profile, own in dirs
 +                        ],
 +                        scratch, state,
 +                    )
-+                leased: dict[str, str] = {}
-+                for path, _, _ in dirs:
-+                    leased.update(desktop_index.leases(path))
++                leased = desktop_index.leases([path for path, _, _ in dirs])
 +                # Read again: the records above can take a while, and a
 +                # window opened meanwhile has loaded its registry.
 +                live = open_windows()
@@ -106,7 +114,7 @@ index 377140365488fe519e00a279e2001e14d4bf5343..8a06b51923c61eeae3de9bfa98a6f3a0
      def _window_open(self, window: Path, stock: Path) -> bool:
          """Is a window open on the profile ``window``? The session sync
 diff --git a/src/claude_swap/desktop_index.py b/src/claude_swap/desktop_index.py
-index 6d38a38e6b7b5e6aeead87433954e0b98703b6b7..0078fc9653d10b0a19e0ee0c217d570a425be2c7 100644
+index 38e518aa26d77cba8b55d1fac2e11d4b18fc62c7..784fb5701039f232f2974e006d14a7c2e8e46c09 100644
 --- a/src/claude_swap/desktop_index.py
 +++ b/src/claude_swap/desktop_index.py
 @@ -22,6 +22,11 @@ it was made never outranks a later save.
@@ -154,7 +162,7 @@ index 6d38a38e6b7b5e6aeead87433954e0b98703b6b7..0078fc9653d10b0a19e0ee0c217d570a
  def _dump(record: dict) -> str:
      return json.dumps(record, separators=(",", ":"), ensure_ascii=False)
  
-@@ -370,3 +387,166 @@ def sync(dirs: list[IndexDir], scratch_roots: list[Path], state_file: Path) -> i
+@@ -381,3 +398,173 @@ def sync(dirs: list[IndexDir], scratch_roots: list[Path], state_file: Path) -> i
          state_file, json.dumps({"dirs": synced, "partial": sorted(partial)})
      )
      return changes
@@ -180,13 +188,20 @@ index 6d38a38e6b7b5e6aeead87433954e0b98703b6b7..0078fc9653d10b0a19e0ee0c217d570a
 +    return None
 +
 +
-+def leases(index: Path) -> dict[str, str]:
++def leases(indexes: list[Path]) -> dict[str, str]:
 +    """Worktree name -> the session whose record is in it, for every live
-+    session in ``index``. A record is read again only once it changed; one
-+    that could not be read is left out and read again next time."""
++    session in ``indexes``. Where they hold a record in different versions,
++    as they do until its copies have all landed, the newest speaks: an
++    older one may still lease a worktree the session has since left. A
++    record is read again only once it changed; one that could not be read
++    is left out and read again next time."""
++    newest: dict[str, tuple[int, Path, str]] = {}
++    for index in indexes:
++        for name, (fingerprint, mtime) in _listing(index).items():
++            if name not in newest or mtime > newest[name][0]:
++                newest[name] = (mtime, index / name, fingerprint)
 +    found = {}
-+    for name, (fingerprint, _) in _listing(index).items():
-+        path = index / name
++    for _, path, fingerprint in newest.values():
 +        cached = _LEASES.get(str(path))
 +        if cached is None or cached[0] != fingerprint:
 +            try:
@@ -322,10 +337,10 @@ index 6d38a38e6b7b5e6aeead87433954e0b98703b6b7..0078fc9653d10b0a19e0ee0c217d570a
 +                    os.unlink(tmp)
 +    return changes
 diff --git a/tests/test_desktop.py b/tests/test_desktop.py
-index 690eff3adc55ebbd93c9e5bd0d70f1eff7604528..bf059ccf5fb821cd363c301b6f60d26c02e98345 100644
+index 7bfd2aaf4a2c431363abc62b33ca3169567ee5b6..7aacb88c098b3b873d7c09409aaf8684a9dafbfe 100644
 --- a/tests/test_desktop.py
 +++ b/tests/test_desktop.py
-@@ -815,6 +815,19 @@ class TestSharedState:
+@@ -860,6 +860,19 @@ class TestSharedState:
              manager.sync_session_index()
          assert held and all(held)
  
@@ -345,7 +360,7 @@ index 690eff3adc55ebbd93c9e5bd0d70f1eff7604528..bf059ccf5fb821cd363c301b6f60d26c
      def _three(self, tmp_path):
          dirs = [tmp_path / name for name in "abc"]
          for d in dirs:
-@@ -977,6 +990,174 @@ class TestSharedState:
+@@ -1065,6 +1078,188 @@ class TestSharedState:
          assert manager.sync_session_index() == 1
          assert (two / "local_b.json").read_text() == "b"
  
@@ -386,23 +401,37 @@ index 690eff3adc55ebbd93c9e5bd0d70f1eff7604528..bf059ccf5fb821cd363c301b6f60d26c
 +    def test_leases_read_a_record_again_only_once_it_changed(self, tmp_path):
 +        record = tmp_path / "local_s.json"
 +        record.write_text(json.dumps({"sessionId": "local_s", "worktreeName": "wt-a"}))
-+        assert desktop_index.leases(tmp_path) == {"wt-a": "local_s"}
++        assert desktop_index.leases([tmp_path]) == {"wt-a": "local_s"}
 +        with patch.object(desktop_index, "_lease") as read:
-+            assert desktop_index.leases(tmp_path) == {"wt-a": "local_s"}
++            assert desktop_index.leases([tmp_path]) == {"wt-a": "local_s"}
 +        read.assert_not_called()
 +        record.write_text(json.dumps({"sessionId": "local_s", "worktreeName": "wt-b2"}))
-+        assert desktop_index.leases(tmp_path) == {"wt-b2": "local_s"}
++        assert desktop_index.leases([tmp_path]) == {"wt-b2": "local_s"}
 +        record.write_text(json.dumps({"sessionId": "local_s", "worktreeName": "wt-b2", "isArchived": True}))
-+        assert desktop_index.leases(tmp_path) == {}
++        assert desktop_index.leases([tmp_path]) == {}
++
++    def test_the_newest_copy_of_a_record_says_what_it_leases(self, tmp_path):
++        """Until every copy has landed an index can hold an older version,
++        which may still lease a worktree the session has since left."""
++        old, new = tmp_path / "old", tmp_path / "new"
++        for d, worktree, mtime in ((old, "wt-old", 1), (new, "wt-new", 2)):
++            d.mkdir()
++            (d / "local_s.json").write_text(json.dumps({"sessionId": "local_s", "worktreeName": worktree}))
++            os.utime(d / "local_s.json", ns=(1, mtime * 1_000_000_000))
++        assert desktop_index.leases([old, new]) == {"wt-new": "local_s"}
++        assert desktop_index.leases([new, old]) == {"wt-new": "local_s"}
++        (new / "local_s.json").write_text(json.dumps({"sessionId": "local_s", "worktreeName": "wt-new", "isArchived": True}))
++        os.utime(new / "local_s.json", ns=(1, 3_000_000_000))
++        assert desktop_index.leases([new, old]) == {}
 +
 +    def test_a_record_that_could_not_be_read_is_read_again(self, tmp_path):
 +        record = tmp_path / "local_s.json"
 +        record.write_text(json.dumps({"sessionId": "local_s", "worktreeName": "wt-a"}))
 +        lease = desktop_index._lease
 +        with patch.object(desktop_index, "_lease", side_effect=PermissionError(13, "denied")):
-+            assert desktop_index.leases(tmp_path) == {}
++            assert desktop_index.leases([tmp_path]) == {}
 +        with patch.object(desktop_index, "_lease", side_effect=lease) as read:
-+            assert desktop_index.leases(tmp_path) == {"wt-a": "local_s"}
++            assert desktop_index.leases([tmp_path]) == {"wt-a": "local_s"}
 +        read.assert_called_once()
 +
 +    def test_a_window_without_a_registry_gets_one(self, manager, index, stock, tmp_path):
