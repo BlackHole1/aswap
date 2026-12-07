@@ -1,0 +1,571 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ertem Biyik <ertembiyik@gmail.com>
+Date: Sun, 6 Dec 2026 15:48:54 +0800
+Subject: fix: open the stock app as the window of the account signed in there
+
+The session sync files that account's "No folder" chats for the stock
+app, but opening the account started a separate profile window, which
+then listed those chats as one folder each. The account signed in to
+the stock app now opens, lists and quits as the stock app.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/claude_swap/cli.py b/src/claude_swap/cli.py
+index 569efc12bbc06d5c40e0c366602322e70f721646..aa39f21f523e43a3d22383735aef5c1af7e07315 100644
+--- a/src/claude_swap/cli.py
++++ b/src/claude_swap/cli.py
+@@ -459,7 +459,10 @@ def _desktop_command(argv: list[str]) -> None:
+             "picked by its slot in the account table; the credential cswap "
+             "stores for Claude Code is not used or copied. The first open "
+             "shows a sign-in: sign in to that account once, and it stays "
+-            "signed in. Several accounts can be open at once. The Code tab's "
++            "signed in. Several accounts can be open at once. The account "
++            "the stock app is signed in as has that app as its window, which "
++            "opens, restarts and closes like the others; on Windows it gets "
++            "a window of its own instead. The Code tab's "
+             "local sessions are shared with the stock profile and between "
+             "accounts (setting desktop.shareSessions); on Windows the account "
+             "the stock app is signed in as only gains new sessions that way, "
+diff --git a/src/claude_swap/desktop.py b/src/claude_swap/desktop.py
+index bf9b7d5a21c58ecd60302909e43d646b2e5443c9..afdea82eb45f9bb687ee820c23a16c5fcb4befa3 100644
+--- a/src/claude_swap/desktop.py
++++ b/src/claude_swap/desktop.py
+@@ -194,12 +194,20 @@ def stock_instance_running(
+     handler, the wrapper around each Claude Code session), and so does
+     whoever else starts one (Chrome, for the app's native messaging host).
+     """
++    return bool(stock_pids(app, platform, strict=strict))
++
++
++def stock_pids(
++    app: Path, platform: Platform | None = None, *, strict: bool = False
++) -> list[int]:
++    """PIDs of ``app``'s main processes on the stock profile, as
++    ``stock_instance_running`` finds them."""
+     platform = platform or Platform.detect()
+     try:
+         if platform == Platform.WINDOWS:
+             raise OSError("no check for the stock app on Windows")
+         proc = subprocess.run(
+-            ["ps", "-axo", "command="], capture_output=True, text=True, timeout=10,
++            ["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=10,
+         )
+         if strict and proc.returncode != 0:
+             raise OSError((proc.stderr or "").strip() or f"exit status {proc.returncode}")
+@@ -208,11 +216,16 @@ def stock_instance_running(
+             raise SessionError(
+                 f"Could not tell whether Claude Desktop is open on its own profile ({exc})."
+             ) from exc
+-        return False
+-    return any(
+-        _is_main_process(line, app) and USER_DATA_FLAG not in line
+-        for line in proc.stdout.splitlines()
+-    )
++        return []
++    found = []
++    for line in proc.stdout.splitlines():
++        parts = line.strip().split(None, 1)
++        if (
++            len(parts) == 2 and parts[0].isdigit()
++            and _is_main_process(parts[1], app) and USER_DATA_FLAG not in parts[1]
++        ):
++            found.append(int(parts[0]))
++    return found
+ 
+ 
+ def _is_main_process(command: str, app: Path) -> bool:
+@@ -235,8 +248,9 @@ def _user_data_arg(data_dir: Path) -> str:
+     return f"{USER_DATA_FLAG}={data_dir}"
+ 
+ 
+-def launch(app: Path, data_dir: Path, platform: Platform | None = None) -> None:
+-    """Start a new Claude Desktop instance bound to ``data_dir``, detached.
++def launch(app: Path, data_dir: Path | None, platform: Platform | None = None) -> None:
++    """Start a new Claude Desktop instance bound to ``data_dir``, or to the
++    stock profile when it is None, detached.
+ 
+     macOS goes through ``open -n`` so LaunchServices owns the process: a
+     direct binary launch stays a child of this terminal, steals focus, and
+@@ -247,10 +261,10 @@ def launch(app: Path, data_dir: Path, platform: Platform | None = None) -> None:
+         SessionError: the launcher reported failure.
+     """
+     platform = platform or Platform.detect()
+-    arg = _user_data_arg(data_dir)
++    args = [] if data_dir is None else [_user_data_arg(data_dir)]
+     if platform == Platform.MACOS:
+         proc = subprocess.run(
+-            ["open", "-n", "-a", str(app), "--args", arg],
++            ["open", "-n", "-a", str(app), *(["--args", *args] if args else [])],
+             capture_output=True, text=True,
+         )
+         if proc.returncode != 0:
+@@ -272,7 +286,7 @@ def launch(app: Path, data_dir: Path, platform: Platform | None = None) -> None:
+     else:
+         kwargs["start_new_session"] = True
+     try:
+-        subprocess.Popen([str(app), arg], **kwargs)
++        subprocess.Popen([str(app), *args], **kwargs)
+     except OSError as exc:
+         raise SessionError(f"could not start {app}: {exc}") from exc
+ 
+@@ -371,7 +385,8 @@ def _windows_matching_pids(needle: str) -> subprocess.CompletedProcess:
+ 
+ 
+ def quit_instance(
+-    data_dir: Path, timeout: float = QUIT_TIMEOUT_S, platform: Platform | None = None
++    data_dir: Path, timeout: float = QUIT_TIMEOUT_S, platform: Platform | None = None,
++    pids_of: Callable[[], list[int]] | None = None,
+ ) -> bool:
+     """Ask the account's window to quit, then force it once ``timeout`` passes.
+ 
+@@ -379,30 +394,35 @@ def quit_instance(
+     both shut down cleanly on TERM, taking their helpers with them, but a
+     helper killed underneath them counts as a crash and the next start
+     opens with a restore bar. Only the forced round hits every process.
+-    Returns True when something was running.
++    Returns True when something was running. ``pids_of`` replaces the
++    lookup by ``--user-data-dir``, for the stock profile.
+     """
+     platform = platform or Platform.detect()
+-    pids = running_pids(data_dir, platform)
++    pids_of = pids_of or (lambda: running_pids(data_dir, platform))
++    pids = pids_of()
+     if not pids:
+         return False
+     _signal(main_pids(pids, platform) or pids, force=False, platform=platform)
+     deadline = time.monotonic() + timeout
+-    while running_pids(data_dir, platform):
++    while pids_of():
+         if time.monotonic() >= deadline:
+-            _signal(running_pids(data_dir, platform), force=True, platform=platform)
++            _signal(pids_of(), force=True, platform=platform)
+             break
+         time.sleep(0.2)
+     return True
+ 
+ 
+ def wait_closed(
+-    data_dir: Path, timeout: float = QUIT_TIMEOUT_S, platform: Platform | None = None
++    data_dir: Path, timeout: float = QUIT_TIMEOUT_S, platform: Platform | None = None,
++    pids_of: Callable[[], list[int]] | None = None,
+ ) -> bool:
+     """Wait until nothing runs on ``data_dir``; False when something still
+     does after ``timeout``. ``quit_instance`` returns right after its forced
+-    round, before those processes are gone."""
++    round, before those processes are gone. ``pids_of`` is the lookup
++    ``quit_instance`` was given."""
++    pids_of = pids_of or (lambda: running_pids(data_dir, platform))
+     deadline = time.monotonic() + timeout
+-    while running_pids(data_dir, platform):
++    while pids_of():
+         if time.monotonic() >= deadline:
+             return False
+         time.sleep(0.2)
+@@ -532,6 +552,37 @@ class DesktopManager:
+     def data_dir(self, account_num: str, email: str) -> Path:
+         return desktop_dir_for(self.switcher.backup_dir, account_num, email)
+ 
++    def window_dir(self, account_num: str, email: str) -> Path:
++        """The profile of the account's window: the stock app's for the
++        account signed in there, else its own. On Windows every account
++        keeps its own: nothing there tells whether the stock app runs
++        (``stock_pids``), so it could be neither listed as open nor closed."""
++        uuid = self._account_uuid(account_num)
++        stock = default_user_data_dir(self.platform)
++        if self.platform != Platform.WINDOWS and uuid and stock_account_uuid(stock) == uuid:
++            return stock
++        return self.data_dir(account_num, email)
++
++    def _is_stock(self, data_dir: Path) -> bool:
++        return data_dir == default_user_data_dir(self.platform)
++
++    def _pids_of(self, data_dir: Path) -> Callable[[], list[int]] | None:
++        """The lookup ``quit_instance`` and ``wait_closed`` need for the
++        stock profile; None for an account's own."""
++        if self._is_stock(data_dir):
++            return lambda: self.window_pids(data_dir)
++        return None
++
++    def window_pids(self, data_dir: Path) -> list[int]:
++        if self._is_stock(data_dir):
++            return [pid for app in self._stock_apps() for pid in stock_pids(app, self.platform)]
++        return running_pids(data_dir, self.platform)
++
++    def window_pid(self, data_dir: Path) -> int | None:
++        """The process that owns the window on ``data_dir``, if one runs."""
++        found = main_pids(self.window_pids(data_dir), self.platform)
++        return found[0] if found else None
++
+     def app(self) -> Path:
+         if self._app is None:
+             from claude_swap.settings import load_desktop_settings
+@@ -548,14 +599,14 @@ class DesktopManager:
+         for number in sorted(accounts, key=lambda n: int(n) if n.isdigit() else 0):
+             record = accounts[number]
+             email = record.get("email", "")
+-            data_dir = self.data_dir(number, email)
++            data_dir = self.window_dir(number, email)
+             rows.append(DesktopProfile(
+                 number=number,
+                 email=email,
+                 alias=record.get("alias", "") or "",
+                 data_dir=data_dir,
+                 exists=data_dir.is_dir(),
+-                pids=tuple(running_pids(data_dir, self.platform)),
++                pids=tuple(self.window_pids(data_dir)),
+             ))
+         return rows
+ 
+@@ -581,30 +632,6 @@ class DesktopManager:
+         data = self.switcher._get_sequence_data() or {}
+         return str(data.get("accounts", {}).get(number, {}).get("uuid", "") or "")
+ 
+-    def warn_if_stock_login(self, number: str) -> bool:
+-        """Say so when the account is also signed in in a stock Claude window
+-        that is open right now.
+-
+-        Both windows then share the same session files, but each keeps its
+-        own copy in memory: nothing syncs live, their writes overwrite each
+-        other, and only a reload (Cmd+R) rereads a window from disk. Returns
+-        True when it warned.
+-        """
+-        uuid = self._account_uuid(number)
+-        if not uuid:
+-            return False
+-        stock = default_user_data_dir(self.platform)
+-        if stock_account_uuid(stock) != uuid:
+-            return False
+-        if not stock_instance_running(self.app(), self.platform):
+-            return False
+-        warning(
+-            "     also signed in in the stock Claude window: sessions do not "
+-            "sync live between the two windows and their writes overwrite each "
+-            "other. To sync, reload a window (Cmd+R) to reread from disk."
+-        )
+-        return True
+-
+     # -- commands ----------------------------------------------------------
+ 
+     def open(
+@@ -626,12 +653,24 @@ class DesktopManager:
+             if target is None:
+                 continue
+             number, email = target
+-            data_dir = self.data_dir(number, email)
++            data_dir = self.window_dir(number, email)
+             label = f"{number}. {email}"
+-            if running_pids(data_dir, self.platform):
++            if self.window_pids(data_dir):
+                 activate(app, self.platform)
+                 print(f"  {label} {dimmed('already open, brought to the front')}")
+                 continue
++            if self._is_stock(data_dir):
++                # Its profile is the one the others link to, so there is
++                # nothing to link; the sessions still sync before it starts.
++                self.sync_session_index()
++                try:
++                    launch(app, None, self.platform)
++                except SessionError as exc:
++                    report(f"  {label}: {exc}")
++                    failed = True
++                    continue
++                print(f"  {label} {accent('opening')} {dimmed('(the stock Claude window)')}")
++                continue
+             first_time = not data_dir.is_dir()
+             self._mkdir_private(data_dir)
+             self.sync_shared_state(data_dir, number)
+@@ -648,7 +687,6 @@ class DesktopManager:
+                 )
+             else:
+                 print(f"  {label} {accent('opening')}")
+-            self.warn_if_stock_login(number)
+         return 1 if failed else 0
+ 
+     def quit(
+@@ -667,9 +705,9 @@ class DesktopManager:
+             if target is None:
+                 continue
+             number, email = target
+-            data_dir = self.data_dir(number, email)
++            data_dir = self.window_dir(number, email)
+             seen.add(data_dir.name)
+-            if quit_instance(data_dir, platform=self.platform):
++            if quit_instance(data_dir, platform=self.platform, pids_of=self._pids_of(data_dir)):
+                 print(f"  {number}. {email} {accent('closed')}")
+             else:
+                 print(f"  {number}. {email} {dimmed('not open')}")
+@@ -702,10 +740,11 @@ class DesktopManager:
+             if target is None:
+                 continue
+             number, email = target
+-            data_dir = self.data_dir(number, email)
++            data_dir = self.window_dir(number, email)
+             label = f"{number}. {email}"
+-            if quit_instance(data_dir, platform=self.platform):
+-                if not wait_closed(data_dir, platform=self.platform):
++            pids_of = self._pids_of(data_dir)
++            if quit_instance(data_dir, platform=self.platform, pids_of=pids_of):
++                if not wait_closed(data_dir, platform=self.platform, pids_of=pids_of):
+                     report(f"  {label}: its window is still closing; not reopened")
+                     failed = True
+                     continue
+@@ -915,6 +954,11 @@ class DesktopManager:
+             print(dimmed(f"  not syncing Code tab sessions: {exc}"))
+         return changes
+ 
++    def _stock_apps(self) -> list[Path]:
++        # The stock app may run from its usual place while
++        # ``desktop.appPath`` names another copy.
++        return list(dict.fromkeys([self.app(), *default_app_candidates(self.platform)]))
++
+     def _window_open(self, window: Path, stock: Path) -> bool:
+         """Is a window open on the profile ``window``? The session sync
+         only adds files to an open window's profile. A process listing that
+@@ -927,11 +971,9 @@ class DesktopManager:
+         try:
+             if window != stock:
+                 return bool(running_pids(window, self.platform, strict=True))
+-            # The stock app may run from its usual place while
+-            # ``desktop.appPath`` names another copy.
+-            apps = dict.fromkeys([self.app(), *default_app_candidates(self.platform)])
+             return any(
+-                stock_instance_running(app, self.platform, strict=True) for app in apps
++                stock_instance_running(app, self.platform, strict=True)
++                for app in self._stock_apps()
+             )
+         except (ConfigError, SessionError):
+             return True
+diff --git a/src/claude_swap/menubar.py b/src/claude_swap/menubar.py
+index fec108177cbb87617628f21725c6f482a01ae99e..c1ae703bce383c8a25dd57578cd6a7807dfdd26d 100644
+--- a/src/claude_swap/menubar.py
++++ b/src/claude_swap/menubar.py
+@@ -917,7 +917,7 @@ def run(switcher) -> int:
+     )
+ 
+     from claude_swap.autoswitch import AutoSwitchEngine
+-    from claude_swap.desktop import DesktopManager, window_pid
++    from claude_swap.desktop import DesktopManager
+     from claude_swap.settings import load_settings, set_setting
+     from claude_swap.snapshot_source import SnapshotSource
+ 
+@@ -1393,7 +1393,7 @@ def run(switcher) -> int:
+         def _bring_forward(self, data_dir) -> bool:
+             """Activate the instance bound to ``data_dir``; ``open -a`` would
+             pick any of the running ones."""
+-            pid = window_pid(data_dir, self._desktop.platform)
++            pid = self._desktop.window_pid(data_dir)
+             target = pid and AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+             if not target:
+                 return False
+diff --git a/tests/test_desktop.py b/tests/test_desktop.py
+index e92bd1e7c3c20584d6b0d4e92b3a22921cf5fdda..d6b98c6ccaab8d10b81d0e2f98b0b7fa5e97cf00 100644
+--- a/tests/test_desktop.py
++++ b/tests/test_desktop.py
+@@ -783,9 +783,9 @@ class TestSharedState:
+         with patch.object(desktop, "stock_instance_running", _stock_instance_running), \
+              patch.object(manager, "app", return_value=PurePosixPath("/Applications/Claude.app")), \
+              patch.object(desktop.subprocess, "run") as run:
+-            run.return_value = MagicMock(stdout=f"{app} --user-data-dir=/x\n", returncode=0)
++            run.return_value = MagicMock(stdout=_ps(f"{app} --user-data-dir=/x"), returncode=0)
+             assert not manager._window_open(stock, stock)
+-            run.return_value = MagicMock(stdout=f"{app}\n", returncode=0)
++            run.return_value = MagicMock(stdout=_ps(app), returncode=0)
+             assert manager._window_open(stock, stock)
+             run.return_value = MagicMock(stdout="", stderr="ps: no", returncode=1)
+             assert manager._window_open(stock, stock)
+@@ -804,9 +804,9 @@ class TestSharedState:
+              patch.object(manager, "app", return_value=PurePosixPath("/opt/Claude.app")), \
+              patch.object(desktop, "default_app_candidates", return_value=[usual]), \
+              patch.object(desktop.subprocess, "run") as run:
+-            run.return_value = MagicMock(stdout=f"{usual}/Contents/MacOS/Claude\n", returncode=0)
++            run.return_value = MagicMock(stdout=_ps(f"{usual}/Contents/MacOS/Claude"), returncode=0)
+             assert manager._window_open(stock, stock)
+-            run.return_value = MagicMock(stdout="/opt/Claude.app/Contents/MacOS/Claude\n", returncode=0)
++            run.return_value = MagicMock(stdout=_ps("/opt/Claude.app/Contents/MacOS/Claude"), returncode=0)
+             assert manager._window_open(stock, stock)
+             run.return_value = MagicMock(stdout="", returncode=0)
+             assert not manager._window_open(stock, stock)
+@@ -1375,11 +1375,14 @@ class TestSharedState:
+         assert desktop.default_user_data_dir(Platform.LINUX) == home / ".config" / "Claude"
+ 
+ 
+-class TestStockLoginGuard:
+-    """Opening an account that the stock window is already signed in as
+-    gives two windows on the same session files, each cached in memory:
+-    no live sync, writes overwrite each other, Cmd+R rereads. Say so once,
+-    before the launch."""
++def _ps(text: str) -> str:
++    """``ps -axo pid=,command=`` output for the given command lines."""
++    return "".join(f"{i} {line}\n" for i, line in enumerate(text.splitlines(), 100))
++
++
++class TestStockWindow:
++    """The account the stock app is signed in as has that app as its
++    window, so the session sync and the window it opens agree."""
+ 
+     @pytest.fixture
+     def stock(self, tmp_path, sample_sequence_data):
+@@ -1391,40 +1394,99 @@ class TestStockLoginGuard:
+         with patch.object(desktop, "default_user_data_dir", return_value=stock):
+             yield stock
+ 
+-    def test_warns_for_the_stock_login_while_its_window_is_open(
+-        self, manager, stock, capsys
+-    ):
+-        with patch.object(desktop, "stock_instance_running", return_value=True):
+-            assert manager.warn_if_stock_login("1")
+-        out = _plain(capsys.readouterr().out)
+-        assert "also signed in in the stock Claude window" in out
+-        assert "do not sync live" in out and "Cmd+R" in out
++    def test_the_stock_login_opens_the_stock_app(self, manager, stock, capsys):
++        with patch.object(desktop, "stock_pids", return_value=[]), \
++             patch.object(desktop, "running_pids", return_value=[]), \
++             patch.object(desktop, "launch") as launch:
++            assert manager.open(["1", "2"]) == 0
++        assert [c.args[1] for c in launch.call_args_list] == [
++            None, manager.data_dir("2", "account2@example.com"),
++        ]
++        assert not manager.data_dir("1", "account1@example.com").exists()
+ 
+-    def test_quiet_for_another_account(self, manager, stock, capsys):
+-        with patch.object(desktop, "stock_instance_running", return_value=True):
+-            assert not manager.warn_if_stock_login("2")
+-        assert capsys.readouterr().out == ""
++    def test_an_open_stock_app_is_brought_forward(self, manager, stock):
++        with patch.object(desktop, "stock_pids", return_value=[7]), \
++             patch.object(desktop, "activate") as activate, \
++             patch.object(desktop, "launch") as launch:
++            assert manager.open(["1"]) == 0
++        activate.assert_called_once()
++        launch.assert_not_called()
+ 
+-    def test_quiet_when_the_stock_window_is_closed(self, manager, stock, capsys):
+-        with patch.object(desktop, "stock_instance_running", return_value=False):
+-            assert not manager.warn_if_stock_login("1")
+-        assert capsys.readouterr().out == ""
++    def test_profiles_list_the_stock_app_for_its_login(self, manager, stock):
++        with patch.object(desktop, "stock_pids", return_value=[7]), \
++             patch.object(desktop, "running_pids", return_value=[]):
++            rows = {p.number: p for p in manager.profiles()}
++        assert rows["1"].data_dir == stock and rows["1"].running
++        assert rows["2"].data_dir == manager.data_dir("2", "account2@example.com")
++        assert not rows["2"].running
++
++    def test_quit_closes_the_stock_app(self, manager, stock):
++        with patch.object(desktop, "quit_instance", return_value=True) as quit_instance:
++            assert manager.quit(["1"]) == 0
++        assert quit_instance.call_args.args[0] == stock
++        assert quit_instance.call_args.kwargs["pids_of"] is not None
++
++    def test_the_stock_login_syncs_sessions_before_the_stock_app_starts(self, manager, stock):
++        """The stock app reads its session index when it starts, and what
++        the sync held back while it was open lands only once it is closed."""
++        calls = []
++        with patch.object(desktop, "stock_pids", return_value=[]), \
++             patch.object(manager, "sync_session_index", side_effect=lambda: calls.append("sync") or 0), \
++             patch.object(manager, "sync_shared_state") as shared, \
++             patch.object(desktop, "launch", side_effect=lambda *a: calls.append("launch")):
++            assert manager.open(["1"]) == 0
++        assert calls == ["sync", "launch"]
++        shared.assert_not_called()
+ 
+-    def test_quiet_without_a_stock_config(self, manager, stock, capsys):
+-        (stock / "config.json").unlink()
+-        with patch.object(desktop, "stock_instance_running", return_value=True):
+-            assert not manager.warn_if_stock_login("1")
+-        assert capsys.readouterr().out == ""
++    def test_restart_closes_and_reopens_the_stock_app(self, manager, stock):
++        with patch.object(desktop, "quit_instance", return_value=True) as quit_instance, \
++             patch.object(desktop, "wait_closed", return_value=True) as wait_closed, \
++             patch.object(manager, "open", return_value=0) as reopen:
++            assert manager.restart(["1"]) == 0
++        assert quit_instance.call_args.args[0] == stock
++        assert quit_instance.call_args.kwargs["pids_of"] is not None
++        assert wait_closed.call_args.kwargs["pids_of"] is not None
++        reopen.assert_called_once()
++
++    def test_restart_all_takes_the_stock_app_for_its_logins_window(self, manager, stock):
++        asked = []
++
++        def quit_instance(data_dir, pids_of=None, **_):
++            asked.append((data_dir, pids_of and pids_of()))
++            return data_dir == stock
++
++        with patch.object(desktop, "stock_pids", return_value=[7]), \
++             patch.object(desktop, "quit_instance", side_effect=quit_instance), \
++             patch.object(desktop, "wait_closed", return_value=True), \
++             patch.object(manager, "open", return_value=0) as reopen:
++            assert manager.restart([], all_accounts=True) == 0
++        assert asked[0][0] == stock and set(asked[0][1]) == {7}
++        assert asked[1] == (manager.data_dir("2", "account2@example.com"), None)
++        assert [c.args[0] for c in reopen.call_args_list] == [["1"]]
+ 
+-    def test_open_notes_it_under_the_opening_line(self, manager, stock, capsys):
++    def test_restart_leaves_a_stock_app_that_is_still_closing(self, manager, stock):
++        failures = []
++        wait_closed = desktop.wait_closed
++        with patch.object(desktop, "quit_instance", return_value=True), \
++             patch.object(desktop, "stock_pids", return_value=[7]), \
++             patch.object(desktop, "wait_closed", side_effect=lambda d, **kw: wait_closed(d, timeout=0, **kw)), \
++             patch.object(desktop, "launch") as launch:
++            assert manager.restart(["1"], report=failures.append) == 1
++        launch.assert_not_called()
++        assert failures == ["  1. account1@example.com: its window is still closing; not reopened"]
++
++    def test_on_windows_the_stock_login_keeps_its_own_window(self, manager, stock):
++        """Nothing there tells whether the stock app runs, so it could be
++        neither listed as open nor closed."""
++        own = manager.data_dir("1", "account1@example.com")
++        assert manager.window_dir("1", "account1@example.com") == stock
++        manager.platform = Platform.WINDOWS
++        assert manager.window_dir("1", "account1@example.com") == own
+         with patch.object(desktop, "running_pids", return_value=[]), \
+-             patch.object(desktop, "stock_instance_running", return_value=True), \
++             patch.object(manager, "sync_shared_state"), \
+              patch.object(desktop, "launch") as launch:
+             assert manager.open(["1"]) == 0
+-        launch.assert_called_once()
+-        out = _plain(capsys.readouterr().out)
+-        assert out.index("opening") < out.index("also signed in")
+-        assert out.count("1. account1@example.com") == 1
++        assert launch.call_args.args[1] == own
+ 
+     def test_stock_instance_is_the_binary_without_a_profile_flag(self, tmp_path):
+         app = PurePosixPath("/Applications/Claude.app")
+@@ -1433,9 +1495,9 @@ class TestStockLoginGuard:
+             "/Applications/Claude.app/Contents/MacOS/Claude\n"
+         )
+         with patch.object(desktop.subprocess, "run") as run:
+-            run.return_value = MagicMock(stdout=both)
++            run.return_value = MagicMock(stdout=_ps(both))
+             assert desktop.stock_instance_running(app, Platform.MACOS)
+-            run.return_value = MagicMock(stdout=both.splitlines()[0] + "\n")
++            run.return_value = MagicMock(stdout=_ps(both.splitlines()[0]))
+             assert not desktop.stock_instance_running(app, Platform.MACOS)
+         assert run.call_args.args[0][:2] == ["ps", "-axo"]
+ 
+@@ -1470,9 +1532,9 @@ class TestStockLoginGuard:
+             f"{contents}/Helpers/chrome-native-host chrome-extension://abc/\n"
+         )
+         with patch.object(desktop.subprocess, "run") as run:
+-            run.return_value = MagicMock(stdout=others)
++            run.return_value = MagicMock(stdout=_ps(others))
+             assert not desktop.stock_instance_running(app, Platform.MACOS)
+-            run.return_value = MagicMock(stdout=others + f"{contents}/MacOS/Claude\n")
++            run.return_value = MagicMock(stdout=_ps(others + f"{contents}/MacOS/Claude\n"))
+             assert desktop.stock_instance_running(app, Platform.MACOS)
+ 
+     def test_stock_instance_of_a_bare_executable(self):
+@@ -1484,10 +1546,10 @@ class TestStockLoginGuard:
+             "/opt/claude/claude_crashpad_handler --database=/x/2-b/Crashpad\n"
+         )
+         with patch.object(desktop.subprocess, "run") as run:
+-            run.return_value = MagicMock(stdout=others)
++            run.return_value = MagicMock(stdout=_ps(others))
+             assert not desktop.stock_instance_running(app, Platform.LINUX)
+             for stock in ("/opt/claude/claude\n", "/opt/claude/claude --no-sandbox\n"):
+-                run.return_value = MagicMock(stdout=others + stock)
++                run.return_value = MagicMock(stdout=_ps(others + stock))
+                 assert desktop.stock_instance_running(app, Platform.LINUX)
+ 
+     def test_strict_stock_uuid_tells_unreadable_from_no_account(self, tmp_path):
