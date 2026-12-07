@@ -1,0 +1,397 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kevin Cui <bh@bugs.cc>
+Date: Mon, 7 Dec 2026 02:12:16 -0500
+Subject: fix: tell on Windows whether the stock app is running
+
+Nothing on Windows said whether the stock app was open: its main process
+carries no --user-data-dir, and the process check that finds it elsewhere
+reads ps. So the account signed in there kept a window of its own, and
+the session sync took the stock profile for always open, which left that
+account with new sessions only.
+
+A running copy holds lockfile in its data folder against writers. Opening
+that file for writing fails with a sharing violation while the app runs
+and succeeds, or finds no file, once it is gone, so the file now says
+whether the stock app runs: for the session sync and for open. Not
+knowing still reads as open.
+
+The listing and quit need PIDs as well. The helpers all carry the
+profile, the crash handler bare and the rest with the path quoted after
+the equals sign, and the main process is their parent, so one CIM query
+finds the copy from its helpers. A lock that is held with nothing found
+to signal is reported as such by quit and restart, not as a closed
+window, and open starts no second copy.
+
+The stock profile is the per-user install's. The MSIX package keeps its
+data in %LOCALAPPDATA%\Claude-Data, so without the per-user launcher the
+account keeps its own window as before.
+
+Measured on Claude Desktop 18.35363.2 (the MSIX package) on Windows 11,
+against its own data folder: the lock check, and the process query, which
+returned the main process and its eight helpers and neither Claude Code
+process it had started. The per-user install was not at hand, and neither
+start nor quit of the stock app was run on Windows.
+
+diff --git a/src/claude_swap/cli.py b/src/claude_swap/cli.py
+index aa39f21f523e43a3d22383735aef5c1af7e07315..88453a970c9d8a24a7b802a6387e1c31688570e3 100644
+--- a/src/claude_swap/cli.py
++++ b/src/claude_swap/cli.py
+@@ -461,12 +461,11 @@ def _desktop_command(argv: list[str]) -> None:
+             "shows a sign-in: sign in to that account once, and it stays "
+             "signed in. Several accounts can be open at once. The account "
+             "the stock app is signed in as has that app as its window, which "
+-            "opens, restarts and closes like the others; on Windows it gets "
+-            "a window of its own instead. The Code tab's "
++            "opens, restarts and closes like the others; on Windows that "
++            "takes the app's per-user install, and with the MSIX package it "
++            "gets a window of its own instead. The Code tab's "
+             "local sessions are shared with the stock profile and between "
+-            "accounts (setting desktop.shareSessions); on Windows the account "
+-            "the stock app is signed in as only gains new sessions that way, "
+-            "changes to and deletions of the ones it lists do not reach it. "
++            "accounts (setting desktop.shareSessions). "
+             "--sync-envs replaces an "
+             "account's Code tab environments (local and SSH, with their "
+             "settings, SSH connections and, on macOS, environment variables) "
+diff --git a/src/claude_swap/desktop.py b/src/claude_swap/desktop.py
+index afdea82eb45f9bb687ee820c23a16c5fcb4befa3..4b855351036781d56f9992bc8004c39210479085 100644
+--- a/src/claude_swap/desktop.py
++++ b/src/claude_swap/desktop.py
+@@ -69,6 +69,7 @@ USER_DATA_FLAG = "--user-data-dir"
+ # On every process Chromium starts for itself, never on the main one.
+ _CHILD_TYPE_FLAG = " --type="
+ QUIT_TIMEOUT_S = 5.0
++LOCK_FILE = "lockfile"
+ # Where a profile waits between its old slot's name and its new one.
+ RELOCATING_SUFFIX = ".relocating"
+ 
+@@ -244,6 +245,79 @@ def _is_main_process(command: str, app: Path) -> bool:
+     return command == exe or command.startswith(exe + " ")
+ 
+ 
++def windows_lock_held(profile: Path) -> bool | None:
++    """Is a copy of the app running on ``profile``, on Windows? None when
++    that cannot be told.
++
++    A running copy holds ``lockfile`` in its data folder and lets nobody
++    else write to it, so opening the file for writing fails with a sharing
++    violation. No file, no folder or a file that opens means no copy: one
++    left behind is held by nobody. Measured on the data folder of Claude
++    Desktop 18.35363.2 (the MSIX package) on Windows 11: error 32 while the
++    app ran, 0 on a file nobody holds, 2 and 3 without the file or its
++    folder.
++    """
++    import ctypes
++
++    try:
++        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
++    except (AttributeError, OSError):
++        return None
++    from ctypes import wintypes
++
++    kernel32.CreateFileW.restype = wintypes.HANDLE
++    kernel32.CreateFileW.argtypes = [
++        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
++        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
++    ]
++    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
++    ctypes.set_last_error(0)  # type: ignore[attr-defined]
++    # GENERIC_WRITE, every sharing mode, OPEN_EXISTING: the open creates
++    # and changes nothing.
++    handle = kernel32.CreateFileW(
++        str(profile / LOCK_FILE), 0x40000000, 0x7, None, 3, 0, None
++    )
++    if handle != wintypes.HANDLE(-1).value:
++        kernel32.CloseHandle(handle)
++        return False
++    code = ctypes.get_last_error()  # type: ignore[attr-defined]
++    if code in (2, 3):  # ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
++        return False
++    return True if code == 32 else None  # ERROR_SHARING_VIOLATION
++
++
++def windows_stock_pids(profile: Path) -> list[int]:
++    """PIDs of the copy of the app running on the stock profile ``profile``,
++    on Windows, its main process first; empty when the listing fails.
++
++    The stock app's main process carries no ``--user-data-dir``; its
++    helpers all do, written ``--user-data-dir=<dir>`` by the crash handler
++    and ``--user-data-dir="<dir>"`` by the rest, and the main process is
++    their parent (Claude Desktop 18.35363.2, the MSIX package). A parent
++    counts only as a ``claude.exe`` with no ``--type=``: the PID a helper
++    names may by now be another program's.
++    """
++    literal = str(profile).replace("'", "''")
++    script = (
++        f"$p = '{USER_DATA_FLAG}=\\x22?' + [regex]::Escape('{literal}') + '(\\s|\\x22|$)'; "
++        "$all = @(Get-CimInstance Win32_Process); "
++        "$kids = @($all | Where-Object { $_.ProcessId -ne $PID "
++        "-and $_.CommandLine -ne $null -and $_.CommandLine -imatch $p }); "
++        "$main = @($all | Where-Object { $_.Name -ieq 'claude.exe' "
++        "-and $_.CommandLine -notmatch '--type=' "
++        "-and $kids.ParentProcessId -contains $_.ProcessId }); "
++        "@($main + $kids) | ForEach-Object { $_.ProcessId }"
++    )
++    try:
++        proc = subprocess.run(
++            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
++            capture_output=True, text=True, timeout=20,
++        )
++    except (OSError, subprocess.TimeoutExpired):
++        return []
++    return list(dict.fromkeys(int(t) for t in proc.stdout.split() if t.isdigit()))
++
++
+ def _user_data_arg(data_dir: Path) -> str:
+     return f"{USER_DATA_FLAG}={data_dir}"
+ 
+@@ -554,18 +628,33 @@ class DesktopManager:
+ 
+     def window_dir(self, account_num: str, email: str) -> Path:
+         """The profile of the account's window: the stock app's for the
+-        account signed in there, else its own. On Windows every account
+-        keeps its own: nothing there tells whether the stock app runs
+-        (``stock_pids``), so it could be neither listed as open nor closed."""
++        account signed in there, else its own. On Windows that takes the
++        app's per-user install, whose profile the stock one is. The MSIX
++        package keeps its data in ``%LOCALAPPDATA%\\Claude-Data`` (Claude
++        Desktop 18.35363.2), and a profile an earlier install left in
++        ``%APPDATA%`` would never read as open."""
+         uuid = self._account_uuid(account_num)
+         stock = default_user_data_dir(self.platform)
+-        if self.platform != Platform.WINDOWS and uuid and stock_account_uuid(stock) == uuid:
++        if uuid and self._stock_installed() and stock_account_uuid(stock) == uuid:
+             return stock
+         return self.data_dir(account_num, email)
+ 
++    def _stock_installed(self) -> bool:
++        if self.platform != Platform.WINDOWS:
++            return True
++        return any(app.exists() for app in default_app_candidates(self.platform))
++
+     def _is_stock(self, data_dir: Path) -> bool:
+         return data_dir == default_user_data_dir(self.platform)
+ 
++    def _lock_held(self, data_dir: Path) -> bool:
++        """Does the stock app hold ``data_dir`` on Windows, where its lock
++        file and not the process list says so? Not knowing reads as held."""
++        return (
++            self.platform == Platform.WINDOWS and self._is_stock(data_dir)
++            and windows_lock_held(data_dir) is not False
++        )
++
+     def _pids_of(self, data_dir: Path) -> Callable[[], list[int]] | None:
+         """The lookup ``quit_instance`` and ``wait_closed`` need for the
+         stock profile; None for an account's own."""
+@@ -575,6 +664,10 @@ class DesktopManager:
+ 
+     def window_pids(self, data_dir: Path) -> list[int]:
+         if self._is_stock(data_dir):
++            if self.platform == Platform.WINDOWS:
++                # The lock file says whether it runs; the listing only
++                # finds what to signal.
++                return windows_stock_pids(data_dir) if self._lock_held(data_dir) else []
+             return [pid for app in self._stock_apps() for pid in stock_pids(app, self.platform)]
+         return running_pids(data_dir, self.platform)
+ 
+@@ -628,6 +721,8 @@ class DesktopManager:
+             targets.append((number, email))
+         return targets
+ 
++    _NOT_FOUND = "open, but its processes were not found; quit it from its window"
++
+     def _account_uuid(self, number: str) -> str:
+         data = self.switcher._get_sequence_data() or {}
+         return str(data.get("accounts", {}).get(number, {}).get("uuid", "") or "")
+@@ -655,7 +750,7 @@ class DesktopManager:
+             number, email = target
+             data_dir = self.window_dir(number, email)
+             label = f"{number}. {email}"
+-            if self.window_pids(data_dir):
++            if self.window_pids(data_dir) or self._lock_held(data_dir):
+                 activate(app, self.platform)
+                 print(f"  {label} {dimmed('already open, brought to the front')}")
+                 continue
+@@ -709,6 +804,9 @@ class DesktopManager:
+             seen.add(data_dir.name)
+             if quit_instance(data_dir, platform=self.platform, pids_of=self._pids_of(data_dir)):
+                 print(f"  {number}. {email} {accent('closed')}")
++            elif self._lock_held(data_dir):
++                report(f"  {number}. {email}: {self._NOT_FOUND}")
++                failed = True
+             else:
+                 print(f"  {number}. {email} {dimmed('not open')}")
+         if all_accounts:
+@@ -749,6 +847,10 @@ class DesktopManager:
+                     failed = True
+                     continue
+                 print(f"  {label} {accent('closed')}")
++            elif self._lock_held(data_dir):
++                report(f"  {label}: {self._NOT_FOUND}")
++                failed = True
++                continue
+             elif all_accounts:
+                 continue
+             failed = bool(self.open([number], report=report)) or failed
+@@ -962,15 +1064,15 @@ class DesktopManager:
+     def _window_open(self, window: Path, stock: Path) -> bool:
+         """Is a window open on the profile ``window``? The session sync
+         only adds files to an open window's profile. A process listing that
+-        failed, an app that cannot be found and the stock profile on Windows
+-        (``stock_instance_running`` cannot see it there) all read as open,
+-        which costs a late copy and never a lost save. On Windows the
+-        account the stock app is signed in as therefore only ever gains new
+-        sessions: a change to one it lists, or its deletion, does not reach
+-        that account."""
++        failed, an app that cannot be found and, for the stock profile on
++        Windows, a lock file that could not be asked for
++        (``windows_lock_held``) all read as open, which costs a late copy
++        and never a lost save."""
+         try:
+             if window != stock:
+                 return bool(running_pids(window, self.platform, strict=True))
++            if self.platform == Platform.WINDOWS:
++                return self._lock_held(stock)
+             return any(
+                 stock_instance_running(app, self.platform, strict=True)
+                 for app in self._stock_apps()
+diff --git a/tests/test_desktop.py b/tests/test_desktop.py
+index d6b98c6ccaab8d10b81d0e2f98b0b7fa5e97cf00..4b82eca944151a72f4ec2e41ffdca5b2a205f085 100644
+--- a/tests/test_desktop.py
++++ b/tests/test_desktop.py
+@@ -793,7 +793,8 @@ class TestSharedState:
+             assert manager._window_open(stock, stock)
+             run.reset_mock(side_effect=True)
+             manager.platform = Platform.WINDOWS
+-            assert manager._window_open(stock, stock)
++            with patch.object(desktop, "windows_lock_held", return_value=None):
++                assert manager._window_open(stock, stock)
+             run.assert_not_called()
+ 
+     def test_the_stock_app_counts_wherever_it_runs_from(self, manager, stock):
+@@ -1475,18 +1476,116 @@ class TestStockWindow:
+         launch.assert_not_called()
+         assert failures == ["  1. account1@example.com: its window is still closing; not reopened"]
+ 
+-    def test_on_windows_the_stock_login_keeps_its_own_window(self, manager, stock):
+-        """Nothing there tells whether the stock app runs, so it could be
+-        neither listed as open nor closed."""
++    @pytest.fixture
++    def windows(self, manager, stock, tmp_path):
++        """The manager on Windows, with the app's per-user install there."""
++        launcher = tmp_path / "AnthropicClaude" / "claude.exe"
++        launcher.parent.mkdir()
++        launcher.write_bytes(b"")
++        manager.platform = Platform.WINDOWS
++        with patch.object(desktop, "default_app_candidates", return_value=[launcher]), \
++             patch.object(desktop, "running_pids", return_value=[]):
++            yield manager
++
++    def test_on_windows_the_stock_login_takes_the_per_user_install(self, manager, stock, tmp_path):
++        """The stock profile there is the per-user install's. Without it,
++        what an earlier install left behind would never read as open."""
+         own = manager.data_dir("1", "account1@example.com")
+-        assert manager.window_dir("1", "account1@example.com") == stock
++        launcher = tmp_path / "AnthropicClaude" / "claude.exe"
+         manager.platform = Platform.WINDOWS
+-        assert manager.window_dir("1", "account1@example.com") == own
+-        with patch.object(desktop, "running_pids", return_value=[]), \
+-             patch.object(manager, "sync_shared_state"), \
++        with patch.object(desktop, "default_app_candidates", return_value=[launcher]):
++            assert manager.window_dir("1", "account1@example.com") == own
++            launcher.parent.mkdir()
++            launcher.write_bytes(b"")
++            assert manager.window_dir("1", "account1@example.com") == stock
++
++    def test_on_windows_the_lock_file_says_whether_the_stock_app_runs(self, windows, stock):
++        with patch.object(desktop, "windows_stock_pids", return_value=[7, 8]) as listing:
++            with patch.object(desktop, "windows_lock_held", return_value=False):
++                assert windows.window_pids(stock) == []
++                assert not windows._window_open(stock, stock)
++            listing.assert_not_called()
++            # Not knowing is not closed.
++            for held in (True, None):
++                with patch.object(desktop, "windows_lock_held", return_value=held):
++                    assert windows.window_pids(stock) == [7, 8]
++                    assert windows._window_open(stock, stock)
++
++    def test_on_windows_the_stock_app_opens_and_closes_as_its_logins_window(self, windows, stock):
++        with patch.object(desktop, "windows_lock_held", return_value=False), \
++             patch.object(windows, "app", return_value=Path("claude.exe")), \
++             patch.object(windows, "sync_session_index", return_value=0), \
+              patch.object(desktop, "launch") as launch:
+-            assert manager.open(["1"]) == 0
+-        assert launch.call_args.args[1] == own
++            assert windows.open(["1"]) == 0
++        assert launch.call_args.args[1] is None
++        with patch.object(desktop, "windows_lock_held", return_value=True), \
++             patch.object(desktop, "windows_stock_pids", return_value=[7, 8]), \
++             patch.object(desktop, "quit_instance", return_value=True) as quit_instance:
++            assert [p.pids for p in windows.profiles() if p.number == "1"] == [(7, 8)]
++            assert windows.quit(["1"]) == 0
++            assert quit_instance.call_args.kwargs["pids_of"]() == [7, 8]
++
++    def test_on_windows_an_open_stock_app_it_cannot_find_is_not_called_closed(self, windows, stock):
++        """The lock file says it runs and the process listing found nothing
++        to signal: neither "not open" nor a second start is right."""
++        failures = []
++        with patch.object(desktop, "windows_lock_held", return_value=True), \
++             patch.object(desktop, "windows_stock_pids", return_value=[]), \
++             patch.object(windows, "app", return_value=Path("claude.exe")), \
++             patch.object(desktop, "launch") as launch:
++            assert windows.open(["1"], report=failures.append) == 0
++            assert windows.quit(["1"], report=failures.append) == 1
++            assert windows.restart(["1"], report=failures.append) == 1
++            assert windows.restart([], all_accounts=True, report=failures.append) == 1
++        launch.assert_not_called()
++        assert failures == [
++            "  1. account1@example.com: open, but its processes were not found; "
++            "quit it from its window"
++        ] * 3
++
++    def test_windows_finds_the_stock_app_by_its_helpers(self, tmp_path):
++        stock = tmp_path / "it's" / "Claude"
++        with patch.object(desktop.subprocess, "run") as run:
++            run.return_value = MagicMock(stdout="9644\r\n16736\r\n9644\r\n", returncode=0)
++            assert desktop.windows_stock_pids(stock) == [9644, 16736]
++            script = run.call_args.args[0][-1]
++            quoted = str(stock).replace("'", "''")
++            assert f"'--user-data-dir=\\x22?' + [regex]::Escape('{quoted}')" in script
++            # Nothing that would have to survive powershell.exe's own parsing.
++            assert '"' not in script
++            run.side_effect = subprocess.TimeoutExpired("powershell", 20)
++            assert desktop.windows_stock_pids(stock) == []
++
++    @pytest.mark.skipif(sys.platform != "win32", reason="asks Windows for the file")
++    def test_a_file_held_against_writers_reads_as_a_running_copy(self, tmp_path):
++        import ctypes
++        from ctypes import wintypes
++
++        assert desktop.windows_lock_held(tmp_path / "missing") is False
++        assert desktop.windows_lock_held(tmp_path) is False
++        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
++        kernel32.CreateFileW.restype = wintypes.HANDLE
++        kernel32.CreateFileW.argtypes = [
++            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
++            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
++        ]
++        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
++        # As the app takes it: for writing, shared with readers only.
++        handle = kernel32.CreateFileW(
++            str(tmp_path / desktop.LOCK_FILE), 0x40000000, 0x1, None, 2, 0, None
++        )
++        assert handle != wintypes.HANDLE(-1).value
++        try:
++            assert desktop.windows_lock_held(tmp_path) is True
++        finally:
++            kernel32.CloseHandle(handle)
++        # Left behind, held by nobody.
++        assert (tmp_path / desktop.LOCK_FILE).exists()
++        assert desktop.windows_lock_held(tmp_path) is False
++
++    @pytest.mark.skipif(sys.platform == "win32", reason="there the file is asked for")
++    def test_off_windows_the_lock_file_tells_nothing(self, tmp_path):
++        assert desktop.windows_lock_held(tmp_path) is None
+ 
+     def test_stock_instance_is_the_binary_without_a_profile_flag(self, tmp_path):
+         app = PurePosixPath("/Applications/Claude.app")

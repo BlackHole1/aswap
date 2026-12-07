@@ -44,7 +44,7 @@ aswap unlink  # 移除该启动器
 
 ### 每个账户一个 Claude Desktop 窗口
 
-Claude Desktop 同一时间只能登录一个账户。`cswap desktop 2` 会在独立窗口中打开账户 2，并保持其各自的登录状态；`cswap desktop --all` 会打开所有账户。Claude Desktop 本身所登录的账户以该应用作为它的窗口；在 Windows 上则和其他账户一样使用独立窗口。每个窗口的 Code 标签页都显示相同的本地会话，但不是实时的：cswap 会在打开窗口时以及每次刷新菜单栏时在窗口之间复制会话，已经打开的窗口要在 `cswap desktop --restart 2` 之后才会显示这些副本。在 Windows 上，不经 cswap 打开的 Claude Desktop 所登录的账户只会通过这种方式获得新会话：对其已列出会话的修改和删除不会同步过去。实现思路参考了 [guise](https://github.com/siddhjagani/guise)。
+Claude Desktop 同一时间只能登录一个账户。`cswap desktop 2` 会在独立窗口中打开账户 2，并保持其各自的登录状态；`cswap desktop --all` 会打开所有账户。Claude Desktop 本身所登录的账户以该应用作为它的窗口；在 Windows 上需要应用是按用户安装的版本，使用 MSIX 包时则和其他账户一样使用独立窗口。每个窗口的 Code 标签页都显示相同的本地会话，但不是实时的：cswap 会在打开窗口时以及每次刷新菜单栏时在窗口之间复制会话，已经打开的窗口要在 `cswap desktop --restart 2` 之后才会显示这些副本。实现思路参考了 [guise](https://github.com/siddhjagani/guise)。
 
 <img src="../images/cswap-desktop.png" alt="cswap desktop --all opening one Claude Desktop window per account, then cswap desktop listing both as open" width="820">
 
