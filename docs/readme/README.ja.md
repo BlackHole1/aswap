@@ -44,7 +44,7 @@ aswap unlink  # ランチャーを削除
 
 ### アカウントごとに Claude Desktop のウィンドウを開く
 
-Claude Desktop が保持できるログインは一度に 1 つだけです。`cswap desktop 2` はアカウント 2 を専用のウィンドウと専用のログインで開き、`cswap desktop --all` はすべてのアカウントを開きます。Claude Desktop 本体がログインしているアカウントは、そのアプリ自体をウィンドウとして使います。Windows ではアプリのユーザー単位のインストールが必要で、MSIX パッケージの場合は他のアカウントと同じく専用のウィンドウになります。各ウィンドウの Code タブには同じローカルセッションが表示されますが、即時ではありません。cswap はウィンドウを開いたときとメニューバーの更新ごとにセッションをウィンドウ間でコピーし、すでに開いているウィンドウには `cswap desktop --restart 2` の後に表示されます。この方式は [guise](https://github.com/siddhjagani/guise) にならったものです。
+Claude Desktop が保持できるログインは一度に 1 つだけです。`cswap desktop 2` はアカウント 2 を専用のウィンドウと専用のログインで開き、`cswap desktop --all` はすべてのアカウントを開きます。Claude Desktop 本体がログインしているアカウントは、そのアプリ自体をウィンドウとして使います。各ウィンドウの Code タブには同じローカルセッションが表示されますが、即時ではありません。cswap はウィンドウを開いたときとメニューバーの更新ごとにセッションをウィンドウ間でコピーし、すでに開いているウィンドウには `cswap desktop --restart 2` の後に表示されます。この方式は [guise](https://github.com/siddhjagani/guise) にならったものです。
 
 <img src="../images/cswap-desktop.png" alt="cswap desktop --all opening one Claude Desktop window per account, then cswap desktop listing both as open" width="820">
 
