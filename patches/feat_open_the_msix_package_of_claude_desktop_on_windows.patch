@@ -52,7 +52,7 @@ index 88453a970c9d8a24a7b802a6387e1c31688570e3..52f1d8980301e18bef1cac61b1a00d45
              "accounts (setting desktop.shareSessions). "
              "--sync-envs replaces an "
 diff --git a/src/claude_swap/desktop.py b/src/claude_swap/desktop.py
-index 4b855351036781d56f9992bc8004c39210479085..217049850bc3bb6b2291464505bb7287afd77562 100644
+index 4b855351036781d56f9992bc8004c39210479085..0b61d1434ef7b363ff25b6ab1893e65d372f5525 100644
 --- a/src/claude_swap/desktop.py
 +++ b/src/claude_swap/desktop.py
 @@ -72,6 +72,11 @@ QUIT_TIMEOUT_S = 5.0
@@ -276,14 +276,16 @@ index 4b855351036781d56f9992bc8004c39210479085..217049850bc3bb6b2291464505bb7287
          """
          from claude_swap.settings import load_desktop_settings
  
-@@ -928,6 +994,15 @@ class DesktopManager:
+@@ -928,6 +994,17 @@ class DesktopManager:
              if is_link(dest):
                  if link_points_at(dest, src):
                      continue
 +                try:
 +                    left = any(dest.iterdir())
++                except (FileNotFoundError, NotADirectoryError):
++                    left = False  # the link led nowhere
 +                except OSError:
-+                    left = False
++                    left = True  # not knowing is not empty
 +                if left:
 +                    print(dimmed(
 +                        f"  {name} is now shared from {src}; what "
@@ -293,7 +295,7 @@ index 4b855351036781d56f9992bc8004c39210479085..217049850bc3bb6b2291464505bb7287
              elif dest.is_dir():
                  # The stock app rewrites its archived lists while it is open.
 diff --git a/tests/test_desktop.py b/tests/test_desktop.py
-index 4b82eca944151a72f4ec2e41ffdca5b2a205f085..259989fb2f9ee203b7c6c137edb5ddee53263ada 100644
+index 4b82eca944151a72f4ec2e41ffdca5b2a205f085..3769fac51774685d68987e5bcae723f6afe42cbf 100644
 --- a/tests/test_desktop.py
 +++ b/tests/test_desktop.py
 @@ -14,7 +14,7 @@ import os
@@ -428,7 +430,7 @@ index 4b82eca944151a72f4ec2e41ffdca5b2a205f085..259989fb2f9ee203b7c6c137edb5ddee
          data_dir = manager.data_dir("1", "account1@example.com")
          data_dir.mkdir(parents=True)
          elsewhere = tmp_path / "elsewhere"
-@@ -550,6 +612,27 @@ class TestSharedState:
+@@ -550,6 +612,52 @@ class TestSharedState:
          assert (data_dir / "claude-code-sessions").resolve() == (
              stock / "claude-code-sessions"
          ).resolve()
@@ -453,10 +455,35 @@ index 4b82eca944151a72f4ec2e41ffdca5b2a205f085..259989fb2f9ee203b7c6c137edb5ddee
 +        assert (old / "uuid-1" / "local_a.json").read_text() == "a"
 +        said = capsys.readouterr().out
 +        assert f"what {old.resolve()} holds stays there" in said
++
++    def test_a_repointed_link_that_cannot_be_read_is_named_a_dangling_one_is_not(
++        self, manager, stock, tmp_path, capsys
++    ):
++        data_dir = manager.data_dir("1", "account1@example.com")
++        data_dir.mkdir(parents=True)
++        link = data_dir / "claude-code-sessions"
++        link.symlink_to(tmp_path / "gone")
++        manager.sync_shared_state(data_dir)
++        assert "stays there" not in capsys.readouterr().out
++        link.unlink()
++        old = tmp_path / "old stock"
++        old.mkdir()
++        link.symlink_to(old)
++        iterdir = Path.iterdir
++
++        def unreadable(path):
++            if path == link:
++                raise PermissionError(13, "denied")
++            return iterdir(path)
++
++        with patch.object(Path, "iterdir", unreadable):
++            manager.sync_shared_state(data_dir)
++        assert f"what {old.resolve()} holds stays there" in capsys.readouterr().out
++        assert link.resolve() == (stock / "claude-code-sessions").resolve()
  
      def test_sharing_off_removes_the_link_and_keeps_a_real_dir(
          self, manager, stock
-@@ -1367,6 +1450,7 @@ class TestSharedState:
+@@ -1367,6 +1475,7 @@ class TestSharedState:
              home / "Library" / "Application Support" / "Claude"
          )
          monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
@@ -464,7 +491,7 @@ index 4b82eca944151a72f4ec2e41ffdca5b2a205f085..259989fb2f9ee203b7c6c137edb5ddee
          assert desktop.default_user_data_dir(Platform.WINDOWS) == (
              tmp_path / "Roaming" / "Claude"
          )
-@@ -1499,6 +1583,63 @@ class TestStockWindow:
+@@ -1499,6 +1608,63 @@ class TestStockWindow:
              launcher.write_bytes(b"")
              assert manager.window_dir("1", "account1@example.com") == stock
  
@@ -528,7 +555,7 @@ index 4b82eca944151a72f4ec2e41ffdca5b2a205f085..259989fb2f9ee203b7c6c137edb5ddee
      def test_on_windows_the_lock_file_says_whether_the_stock_app_runs(self, windows, stock):
          with patch.object(desktop, "windows_stock_pids", return_value=[7, 8]) as listing:
              with patch.object(desktop, "windows_lock_held", return_value=False):
-@@ -1550,7 +1691,7 @@ class TestStockWindow:
+@@ -1550,7 +1716,7 @@ class TestStockWindow:
              assert desktop.windows_stock_pids(stock) == [9644, 16736]
              script = run.call_args.args[0][-1]
              quoted = str(stock).replace("'", "''")
