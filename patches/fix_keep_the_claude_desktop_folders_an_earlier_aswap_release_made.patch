@@ -1,0 +1,923 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kevin Cui <bh@bugs.cc>
+Date: Thu, 17 Dec 2026 00:15:52 -0500
+Subject: fix: keep the Claude Desktop folders an earlier aswap release made
+
+An earlier aswap release opened an account's Claude Desktop window on
+`desktop/<slot>-<email slug>`. `cswap desktop` is now upstream's, which
+names the folder `<email slug>-<hash>`. After the upgrade every account
+would open on a new, empty folder: signed out, its environments and
+worktree registry gone from view, and the folder it had used listed as
+no account's.
+
+An account keeps the folder that release made for as long as no window
+has run on the one upstream names. `switcher._desktop_dir` is where every
+reader asks for the folder (the list, open, `--delete`, `cswap remove`,
+the session sync, the environment sync), so that is where it is looked
+up; `cswap desktop` asked `desktop.profile_dir` directly and now asks
+the same place.
+
+The folder is used where it is and never renamed. It holds files that
+record their own absolute path (the worktree registry, the git data
+under `git-shadow`), session records and other windows' scratch links
+point into it, and a copy the earlier release started still runs with
+that path on its command line, which is how it is found.
+
+It is the folder carrying the account's slot number. A slot that was
+removed and added again has another number, so the one folder with this
+email's slug is taken too, when no other account's email reads the same.
+
+The number in the name is the slot the account had when that release
+made the folder, and that release renamed the folder when `cswap swap`
+or `cswap move` changed the number. Used where it is, the name alone
+would hand the folder to whichever account now sits in that slot: two
+accounts that share an email across organisations would each open the
+other's sign-in after a swap, and removing one would delete the other's
+folder. So before an account gets another slot number, or a slot goes
+to another account, the owner of each of these folders is written to
+`desktop/.legacy-folders.json` (`pin_legacy_dirs`, from
+`_relocate_app_profiles` and `_delete_account_files`, with the slot
+table as it still is). An owner is the name upstream gives the
+account's folder, made of its email and organisation and of no slot
+number. A recorded folder is that account's in whatever slot, and no
+other account's. A record that cannot be written stops the swap or
+move. One that is there and cannot be read stops more: after a swap the
+slot numbers say the other account, so none of these folders is opened
+or deleted and no slot number is changed until the file reads again.
+The refusal says to restore a copy known to be right, or how to write
+the file again, with the entry the account needs and the folders named
+for its email. It says that list is no record of whose each folder is,
+which nothing here knows, and it does not offer deleting the file: the
+slot numbers decide then, which is the other account's folder for one
+email in two organisations and for two emails that give one slug
+(`a+b@x.co` and `a_b@x.co`). An account with no such folder is not
+asked about the record.
+
+Folders that cannot be listed stop the same things, where a root that
+is not there is simply no folders: taken for none, they would be left
+out of the record and the slot change would go ahead.
+
+A folder named for an account's email that is no account's when the
+record is written (two of them and neither with the account's slot
+number, or one for two accounts of that email) is recorded with an
+empty owner. Left out it would become an account's the moment a slot
+number came to match its name, or the other account went, with nothing
+to say whose sign-in it holds. It stays listed as a folder with no
+account slot until the record is edited.
+
+`remove_account` writes the record before it deletes anything: the
+desktop folder goes before `_delete_account_files` runs, so a record
+that failed there left the account stored without its folder. A write
+that would only drop a folder that is gone is let go when it fails.
+
+diff --git a/docs/desktop.md b/docs/desktop.md
+index 8fdf970e23dc6b16f12a5f2c3d5c181d6a3ff207..06c3d04b94130dff0212b116bde2baf77f06a731 100644
+--- a/docs/desktop.md
++++ b/docs/desktop.md
+@@ -87,6 +87,8 @@ It is a replacement, not a merge. The target's windows must be closed, and so mu
+ 
+ Each account's window has a folder in `desktop/` under the [backup directory](../README.md#data-locations), named after the account's email. It holds that window's sign-in, its list of conversations and the Claude Code the app downloads for its Code tab, which makes it several hundred megabytes.
+ 
++A window first opened with an earlier aswap release keeps the folder that release made, named after the account's slot number and email (`2-you_example.com`). cswap uses it where it is and never moves it: the app records the folder's own path inside it. `cswap desktop` lists it as that account's window, and it is deleted the same ways. The folder stays that account's when `cswap swap` or `cswap move` gives the account another slot number: before the numbers change, cswap writes down which account each of these folders belongs to, in `.legacy-folders.json` beside them. When that file is there and cannot be read, cswap opens and deletes none of these folders and changes no slot number, and says how to write the file again. The same holds when the folders cannot be listed. A folder cswap could not tell the account of at that moment (two of them for one account, or one for two accounts with the same email) is written down as no account's and stays listed as a folder with no account slot: no later slot number makes it an account's, only an edit of that file does.
++
+ The folder is deleted with its account by `cswap remove`, which names it before asking, by `cswap desktop N --delete`, and with everything else by `cswap purge`. All three refuse while the window is open: quit that window first, with `cswap desktop --quit N`. On Windows a closed window still counts as open until you [quit the app](#on-windows). A window you open while `cswap purge` is deleting waits, and is then not started. `cswap swap` and `cswap move` leave the folder with its account.
+ 
+ Opening a window and deleting a folder take turns through one empty lock file, `~/.claude/.cswap-desktop.lock`. `cswap purge` leaves it behind.
+diff --git a/src/claude_swap/cli.py b/src/claude_swap/cli.py
+index 68d3096a4e45801153318062230e3818aeaa2bd4..b6d28871a3f5ab43191ae704441b1d7176c83883 100644
+--- a/src/claude_swap/cli.py
++++ b/src/claude_swap/cli.py
+@@ -1129,7 +1129,7 @@ Examples:
+         from claude_swap.desktop_manager import DesktopManager
+ 
+         account_num, email, org_uuid = switcher.resolve_account(args.account)
+-        folder = desktop.profile_dir(switcher.backup_dir, email, org_uuid)
++        folder = DesktopManager(switcher).data_dir(account_num)
+         label = f"Account-{account_num} ({email})"
+ 
+         if args.delete:
+diff --git a/src/claude_swap/desktop_manager.py b/src/claude_swap/desktop_manager.py
+index dcb34c61489fb121f7635037ef317e94676d5c13..9dc2b28a1ad9ad410fb54398b794f7ca9a13e6b8 100644
+--- a/src/claude_swap/desktop_manager.py
++++ b/src/claude_swap/desktop_manager.py
+@@ -38,7 +38,7 @@ app.
+ argument its processes carry (``chromium.py``): the main process is asked to
+ quit, and every process of the copy is ended once
+ ``chromium.QUIT_TIMEOUT_S`` has passed. The folder is the one
+-``desktop.profile_dir`` names for the account, so it is the copy
++``switcher._desktop_dir`` names for the account, so it is the copy
+ ``cswap desktop <account>`` started. The normal app carries no such
+ argument: on macOS it is the main process ``stock_copy`` finds, on Windows
+ the parent of the helpers that carry its data folder.
+@@ -96,6 +96,11 @@ if TYPE_CHECKING:
+ SESSION_INDEX = "claude-code-sessions"
+ # What the last session index sync saw, under the desktop root.
+ SESSION_SYNC_STATE = ".session-index.json"
++# Which account each folder an earlier aswap release made belongs to, under
++# the desktop root (``pin_legacy_dirs``).
++LEGACY_OWNERS = ".legacy-folders.json"
++# The owner ``LEGACY_OWNERS`` gives a folder no account could be told to own.
++NO_OWNER = ""
+ SHARED_STATE_ITEMS: tuple[str, ...] = (
+     SESSION_INDEX,
+     "local-agent-mode-sessions",
+@@ -143,6 +148,203 @@ def stock_installed() -> bool:
+     )
+ 
+ 
++def _owner(account: dict) -> str:
++    """What ``LEGACY_OWNERS`` knows an account by: the name upstream gives
++    its folder, which is made of its email and organisation and of no slot
++    number."""
++    return desktop.profile_name(
++        account.get("email", ""), account.get("organizationUuid", "") or ""
++    )
++
++
++def _legacy_owners(root: Path, whose: str = "") -> dict[str, str]:
++    """Folder name to owner (``_owner``) as ``pin_legacy_dirs`` recorded
++    them; empty without a record.
++
++    Raises:
++        SessionError: the record is there and cannot be read or is not what
++            ``pin_legacy_dirs`` writes. Which account a folder belongs to
++            is then not known: after a swap the slot number in its name
++            says the other account. ``whose`` is a sentence the refusal
++            adds on the entry the caller was after.
++    """
++    path = root / LEGACY_OWNERS
++    try:
++        text = path.read_text(encoding="utf-8")
++    except (FileNotFoundError, NotADirectoryError):
++        return {}
++    except (OSError, ValueError) as exc:
++        raise SessionError(_unreadable_record(path, exc, whose)) from exc
++    try:
++        data = json.loads(text)
++    except ValueError as exc:
++        raise SessionError(_unreadable_record(path, exc, whose)) from exc
++    if not isinstance(data, dict) or not all(
++        isinstance(owner, str) for owner in data.values()
++    ):
++        raise SessionError(
++            _unreadable_record(path, "not a record of folder owners", whose)
++        )
++    return data
++
++
++def _unreadable_record(path: Path, why: object, whose: str) -> str:
++    """The refusal for a record that cannot be read. It does not offer
++    deleting the file: with no record the slot number in a folder's name
++    decides, and for two accounts whose emails give one slug, the same
++    email or two that read alike, that is the other account's once the two
++    changed slots. Nor does it say whose a folder is, which nothing here
++    knows: a file written from a guess reads as well as the right one."""
++    return (
++        f"Could not read {path} ({why}). It says which account each Claude "
++        "Desktop folder made by an earlier aswap release belongs to, so "
++        "until it reads again none of those folders is opened or deleted "
++        "and no slot number is changed. Restore a copy of the file that is "
++        "known to be right. To write it again instead: it is one JSON "
++        "object that gives, for the name of each of those folders, the "
++        "name its account's folder has under the current naming, or an "
++        f"empty name for a folder that is no account's.{whose} Be sure of "
++        "each folder's account before you write it: a file that reads but "
++        "pairs them wrong sends an account to another's sign-in."
++    )
++
++
++def _legacy_found(root: Path, slug: str) -> list[Path]:
++    """The folders under ``root`` an earlier aswap release named for an
++    email with ``slug``, sorted; empty when ``root`` is not there.
++
++    Raises:
++        SessionError: ``root`` is there and cannot be listed. No folder is
++            then known not to be there, which is not the same as none.
++    """
++    name = re.compile(rf"\d+-{re.escape(slug)}")
++    try:
++        return sorted(
++            d for d in root.iterdir()
++            if name.fullmatch(d.name) and d.is_dir() and not is_link(d)
++        )
++    except (FileNotFoundError, NotADirectoryError):
++        return []
++    except OSError as exc:
++        raise SessionError(
++            f"Could not list {root} ({exc}), so the Claude Desktop folders "
++            "an earlier aswap release made there cannot be told. Until it "
++            "can be listed none of them is opened or deleted and no slot "
++            "number is changed."
++        ) from exc
++
++
++def legacy_dir(backup_dir: Path, account: dict, accounts: dict) -> Path | None:
++    """The data folder an earlier aswap release made for ``account``, one of
++    the records in ``accounts`` (slot number to record); None without one.
++
++    That release named a folder ``<slot>-<email slug>`` where upstream names
++    it ``<email slug>-<hash>``. The folder holds the window's sign-in, its
++    environments, and files that record their own absolute paths (the
++    worktree registry, the git data under ``git-shadow``), and sessions and
++    other windows' scratch links point into it, so it is used where it is
++    and never moved.
++
++    A folder ``pin_legacy_dirs`` recorded an owner for is that account's
++    whatever slot the account is in now, and no other account's; one it
++    recorded as nobody's (``NO_OWNER``) is no account's. A folder not in
++    the record is the account's when it carries the account's slot number.
++    A slot that was removed and added again has another number, so the one
++    such folder with this email's slug is taken too, when no other
++    account's email reads the same.
++
++    Raises:
++        SessionError: the folders cannot be listed (``_legacy_found``), or
++            one with this email's slug is there and the record of owners
++            cannot be read (``_legacy_owners``).
++    """
++    from claude_swap.session import slugify_email
++
++    email = account.get("email", "")
++    if not email:
++        return None
++    slug = slugify_email(email)
++    org = account.get("organizationUuid", "") or ""
++    root = desktop.desktop_root(backup_dir)
++    found = _legacy_found(root, slug)
++    if not found:
++        return None
++    mine = _owner(account)
++    org_name = account.get("organizationName", "") or ""
++    owners = _legacy_owners(
++        root,
++        f' For {email}{f" ({org_name})" if org_name else ""} that name is '
++        f'"{mine}", and the folders named for its email are: '
++        f'{", ".join(d.name for d in found)}. Whose each of them is, that '
++        "list does not say.",
++    )
++    for folder in found:
++        if owners.get(folder.name) == mine:
++            return folder
++    free = [d for d in found if d.name not in owners]
++    for number, record in accounts.items():
++        same = record is account or (
++            record.get("email", "") == email
++            and (record.get("organizationUuid", "") or "") == org
++        )
++        if same and root / f"{number}-{slug}" in free:
++            return root / f"{number}-{slug}"
++    if sum(slugify_email(r.get("email", "")) == slug for r in accounts.values()) > 1:
++        return None
++    return free[0] if len(free) == 1 else None
++
++
++def pin_legacy_dirs(backup_dir: Path, accounts: dict) -> None:
++    """Record which account each folder an earlier aswap release made
++    belongs to, for ``legacy_dir`` to go by from then on.
++
++    Called with the slot table as it is right before an account gets
++    another slot number or a slot is given to another account. The number
++    in a folder's name is the slot its account had when that release made
++    it; the folder is not renamed, so once the numbers change the name
++    alone would hand it to whichever account now sits in that slot. A
++    folder already recorded keeps what the record says, and one that is
++    gone leaves the record.
++
++    A folder named for the email of an account here that is no account's
++    at this moment is recorded as nobody's (``NO_OWNER``). Left out, it
++    would become an account's the moment a slot number came to match its
++    name or the other account with that email went, with nothing to say it
++    is: such a folder holds a sign-in. It then takes an edit of the record
++    to give it to an account.
++
++    Raises OSError when the record cannot be written, and SessionError when
++    one that is there cannot be read (it is not written over) or the
++    folders cannot be listed. A write that would only drop folders that
++    are gone is not needed for anything, and one that fails is let go.
++    """
++    from claude_swap.session import slugify_email
++
++    root = desktop.desktop_root(backup_dir)
++    owners = _legacy_owners(root)
++    pinned = {
++        name: owner for name, owner in owners.items()
++        if (root / name).is_dir() and not is_link(root / name)
++    }
++    for account in accounts.values():
++        folder = legacy_dir(backup_dir, account, accounts)
++        if folder is not None:
++            pinned.setdefault(folder.name, _owner(account))
++    emails = {a.get("email", "") for a in accounts.values()} - {""}
++    for slug in sorted({slugify_email(email) for email in emails}):
++        for folder in _legacy_found(root, slug):
++            pinned.setdefault(folder.name, NO_OWNER)
++    if pinned == owners:
++        return
++    try:
++        atomic_write_text(
++            root / LEGACY_OWNERS, json.dumps(pinned, indent=2, sort_keys=True)
++        )
++    except OSError:
++        if not pinned.items() <= owners.items():
++            raise
++
++
+ def stock_account_uuid(stock: Path, *, strict: bool = False) -> str | None:
+     """The account the normal app last signed in as, from its
+     ``config.json`` (``lastKnownAccountUuid``, the uuid cswap stores for an
+@@ -298,7 +500,9 @@ class DesktopManager:
+         return [str(number) for number in data.get("sequence", [])]
+ 
+     def data_dir(self, number: str) -> Path:
+-        """The data folder of the account's window (``desktop.profile_dir``)."""
++        """The data folder of the account's window: the one
++        ``desktop.profile_dir`` names, or the one an earlier aswap release
++        made (``legacy_dir``)."""
+         accounts = (self.switcher._get_sequence_data() or {}).get("accounts", {})
+         return self.switcher._desktop_dir(accounts.get(str(number), {}))
+ 
+diff --git a/src/claude_swap/switcher.py b/src/claude_swap/switcher.py
+index 8c19940f3f0e78748a08dbd9c3daa1aa7d5e0370..5f5da151c948d8b27539603b503c7fc8621e6f35 100644
+--- a/src/claude_swap/switcher.py
++++ b/src/claude_swap/switcher.py
+@@ -1309,6 +1309,7 @@ class ClaudeAccountSwitcher:
+             SessionError: a profile could not be moved; that manager's own
+                 renames are already undone.
+         """
++        self._pin_desktop_folders()
+         for manager in self._app_profile_managers():
+             manager.relocate_profiles(moves)
+             done.append(manager)
+@@ -1343,6 +1344,7 @@ class ClaudeAccountSwitcher:
+         self._ensure_no_live_session(account_num, email, "the operation")
+         chrome = self._chrome_manager()
+         chrome.ensure_closed(account_num, email, "the operation")
++        self._pin_desktop_folders()
+         # The app profile goes first: it holds a login of its own, so one
+         # that fails to delete must leave the account in place to retry.
+         chrome.delete_profile(account_num, email)
+@@ -5731,6 +5733,10 @@ class ClaudeAccountSwitcher:
+         self._ensure_no_live_session(account_num, email, "--remove-account")
+         from claude_swap import desktop
+ 
++        # Before anything is deleted: a record of folder owners that cannot
++        # be read or written stops the removal, and _delete_account_files
++        # asks only after the desktop folder is gone.
++        self._pin_desktop_folders()
+         desktop_dir = self._desktop_dir(account_info)
+         desktop.ensure_closed(desktop_dir)
+         self._chrome_manager().ensure_closed(account_num, email, "--remove-account")
+@@ -5778,16 +5784,52 @@ class ClaudeAccountSwitcher:
+ 
+         self._prune_mappings(email, account_info.get("organizationUuid", ""))
+ 
++    def _pin_desktop_folders(self) -> None:
++        """Record which account each Claude Desktop folder an earlier aswap
++        release made belongs to, while the slot table still says so
++        (``desktop_manager.pin_legacy_dirs``). Every path that gives an
++        account another slot number, or a slot to another account, comes
++        through here first: those folders carry the slot number in their
++        name and are not renamed.
++
++        Raises:
++            SessionError: the record could not be written, one that is
++                there could not be read, or the folders could not be
++                listed. The slot numbers must then stay as they are, or an
++                account would open the folder of another.
++        """
++        from claude_swap.desktop_manager import pin_legacy_dirs
++
++        accounts = (self._get_sequence_data() or {}).get("accounts", {})
++        try:
++            pin_legacy_dirs(self.backup_dir, accounts)
++        except OSError as e:
++            raise SessionError(
++                "Could not record which account each Claude Desktop folder "
++                f"belongs to: {e}"
++            ) from e
++
+     def _desktop_dir(self, account: dict) -> Path:
+         """The data folder of this account's Claude Desktop window
+-        (``desktop.py``), whether or not one was ever opened."""
++        (``desktop.py``), whether or not one was ever opened.
++
++        An account whose window an earlier aswap release opened keeps the
++        folder that release made (``desktop_manager.legacy_dir``), until a
++        window has run on the one named here.
++        """
+         from claude_swap import desktop
+ 
+-        return desktop.profile_dir(
++        folder = desktop.profile_dir(
+             self.backup_dir,
+             account.get("email", ""),
+             account.get("organizationUuid", "") or "",
+         )
++        if desktop.has_profile(folder):
++            return folder
++        from claude_swap.desktop_manager import legacy_dir
++
++        accounts = (self._get_sequence_data() or {}).get("accounts", {})
++        return legacy_dir(self.backup_dir, account, accounts) or folder
+ 
+     def desktop_removal_note(self, account_num: str) -> str | None:
+         """The sentence a confirmation shows before an account is removed,
+@@ -5798,7 +5840,10 @@ class ClaudeAccountSwitcher:
+         account = data.get("accounts", {}).get(str(account_num))
+         if not account:
+             return None
+-        folder = self._desktop_dir(account)
++        try:
++            folder = self._desktop_dir(account)
++        except SessionError:
++            return None  # the removal says why it does not go ahead
+         if not folder.exists():
+             return None
+         size_mb = desktop.folder_size(folder) / 1_000_000
+diff --git a/tests/test_desktop_manager.py b/tests/test_desktop_manager.py
+index fcc31295c833e60b4026d55c31a5ed0bf3ac6ca0..613ebf2eca213b01912371536519ed02955f0f4f 100644
+--- a/tests/test_desktop_manager.py
++++ b/tests/test_desktop_manager.py
+@@ -10,6 +10,7 @@ from __future__ import annotations
+ import json
+ import os
+ import re
++import shutil
+ import subprocess
+ from pathlib import Path, PureWindowsPath
+ from unittest.mock import MagicMock, patch
+@@ -20,7 +21,7 @@ from claude_swap import chromium, cli, desktop, desktop_index
+ from claude_swap import desktop_manager as dm
+ from claude_swap.desktop_manager import DesktopManager
+ from claude_swap.exceptions import SessionError
+-from claude_swap.fsutil import is_link
++from claude_swap.fsutil import is_link, make_dir_link
+ from claude_swap.models import Platform
+ from claude_swap.settings import (
+     load_desktop_settings,
+@@ -1770,6 +1771,465 @@ class TestMenuBar:
+         assert "did not use the folder" in said[0]
+ 
+ 
++class TestLegacyFolders:
++    """A window an earlier aswap release opened keeps the folder that
++    release made, ``<slot>-<email slug>``, used where it is."""
++
++    def _legacy(self, switcher, name="2-account2_example.com"):
++        folder = desktop.desktop_root(switcher.backup_dir) / name
++        folder.mkdir(parents=True)
++        (folder / "config.json").write_text("{}")
++        return folder
++
++    def _named(self, switcher, number="2"):
++        return desktop.profile_dir(
++            switcher.backup_dir, f"account{number}@example.com", ""
++        )
++
++    def test_the_accounts_folder_is_the_one_the_earlier_release_made(
++        self, manager, switcher
++    ):
++        legacy = self._legacy(switcher)
++        assert manager.data_dir("2") == legacy
++        assert manager.data_dir("1") == self._named(switcher, "1")
++
++    def test_an_empty_folder_under_the_new_name_does_not_shadow_it(
++        self, manager, switcher
++    ):
++        legacy = self._legacy(switcher)
++        self._named(switcher).mkdir()
++        assert manager.data_dir("2") == legacy
++
++    def test_a_folder_a_window_ran_on_under_the_new_name_wins(self, manager, switcher):
++        self._legacy(switcher)
++        named = self._named(switcher)
++        named.mkdir()
++        (named / "config.json").write_text("{}")
++        assert manager.data_dir("2") == named
++
++    def test_a_slot_that_got_another_number_keeps_its_folder(self, manager, switcher):
++        legacy = self._legacy(switcher, "7-account2_example.com")
++        assert manager.data_dir("2") == legacy
++
++    def test_two_folders_for_one_email_are_told_apart_by_the_slot_only(
++        self, manager, switcher
++    ):
++        self._legacy(switcher, "7-account2_example.com")
++        self._legacy(switcher, "8-account2_example.com")
++        assert manager.data_dir("2") == self._named(switcher)
++        exact = self._legacy(switcher)
++        assert manager.data_dir("2") == exact
++
++    def test_another_accounts_folder_is_not_taken_for_an_email_that_reads_the_same(
++        self, manager, switcher, sample_sequence_data
++    ):
++        """``a+b@x.co`` and ``a_b@x.co`` share a slug: only the slot number
++        says whose folder it is."""
++        data = sample_sequence_data
++        data["accounts"]["1"]["email"] = "a+b@x.co"
++        data["accounts"]["2"]["email"] = "a_b@x.co"
++        switcher._write_json(switcher.sequence_file, data)
++        legacy = self._legacy(switcher, "1-a_b_x.co")
++        assert manager.data_dir("1") == legacy
++        assert manager.data_dir("2") == desktop.profile_dir(
++            switcher.backup_dir, "a_b@x.co", ""
++        )
++
++    def test_a_link_under_the_old_name_is_not_a_folder(self, manager, switcher, tmp_path):
++        root = desktop.desktop_root(switcher.backup_dir)
++        root.mkdir(parents=True)
++        (tmp_path / "elsewhere").mkdir()
++        make_dir_link(tmp_path / "elsewhere", root / "2-account2_example.com")
++        assert manager.data_dir("2") == self._named(switcher)
++
++    def _siblings(self, switcher):
++        """Accounts 1 and 2 share an email across two organisations, and
++        each has the folder the earlier release made for its slot."""
++        data = switcher._get_sequence_data()
++        for number, org in (("1", "org-a"), ("2", "org-b")):
++            data["accounts"][number].update(
++                email="shared@example.com", organizationUuid=org, organizationName=org
++            )
++        switcher._write_json(switcher.sequence_file, data)
++        return [self._legacy(switcher, f"{n}-shared_example.com") for n in "12"]
++
++    def _folders(self, switcher):
++        """Organisation to folder, for every account with one."""
++        accounts = switcher._get_sequence_data()["accounts"]
++        return {
++            record["organizationUuid"]: switcher._desktop_dir(record)
++            for record in accounts.values() if record.get("organizationUuid")
++        }
++
++    def test_a_swap_leaves_each_account_its_own_folder(self, manager, switcher):
++        """The folders keep the slot numbers in their names, so the numbers
++        alone would hand each account the other's sign-in."""
++        one, two = self._siblings(switcher)
++        switcher.swap_accounts("1", "2")
++        accounts = switcher._get_sequence_data()["accounts"]
++        assert accounts["1"]["organizationUuid"] == "org-b"
++        assert self._folders(switcher) == {"org-a": one, "org-b": two}
++        assert manager.data_dir("2") == one
++
++    def test_a_move_to_a_free_slot_keeps_the_folder(self, manager, switcher):
++        one, two = self._siblings(switcher)
++        switcher.move_account("1", "5")
++        assert switcher._get_sequence_data()["accounts"]["5"]["organizationUuid"] == "org-a"
++        assert self._folders(switcher) == {"org-a": one, "org-b": two}
++
++    def test_removing_an_account_after_a_swap_takes_its_own_folder(
++        self, manager, switcher
++    ):
++        one, two = self._siblings(switcher)
++        switcher.swap_accounts("1", "2")
++        with patch.object(desktop, "ensure_closed"), \
++             patch.object(switcher, "_ensure_no_live_session"), \
++             patch.object(switcher, "_delete_account_credentials"):
++            switcher.remove_account("1", assume_yes=True)
++        assert one.is_dir() and not two.exists()
++        assert self._folders(switcher) == {"org-a": one}
++        record = json.loads((one.parent / dm.LEGACY_OWNERS).read_text())
++        assert list(record) == [one.name]
++
++    def test_an_account_given_a_slot_does_not_take_the_folder_of_the_one_before(
++        self, manager, switcher
++    ):
++        """Slot 2 goes to another organisation of the same email: the
++        folder named for slot 2 stays the first one's."""
++        one, two = self._siblings(switcher)
++        switcher._pin_desktop_folders()
++        data = switcher._get_sequence_data()
++        data["accounts"]["2"].update(organizationUuid="org-c", organizationName="org-c")
++        switcher._write_json(switcher.sequence_file, data)
++        assert self._folders(switcher) == {
++            "org-a": one,
++            "org-c": desktop.profile_dir(switcher.backup_dir, "shared@example.com", "org-c"),
++        }
++
++    def test_a_record_that_cannot_be_written_stops_the_swap(self, manager, switcher):
++        one, two = self._siblings(switcher)
++        with patch.object(dm, "atomic_write_text", side_effect=OSError("read-only")):
++            with pytest.raises(SessionError, match="Could not record .*read-only"):
++                switcher.swap_accounts("1", "2")
++        accounts = switcher._get_sequence_data()["accounts"]
++        assert accounts["1"]["organizationUuid"] == "org-a"
++        assert self._folders(switcher) == {"org-a": one, "org-b": two}
++
++    def test_folders_that_cannot_be_listed_stop_the_swap(self, manager, switcher):
++        """Not seeing the folders is not the same as there being none: a
++        swap that went ahead would leave them to the slot numbers."""
++        one, two = self._siblings(switcher)
++        listing = Path.iterdir
++
++        def denied(folder):
++            if folder == one.parent:
++                raise PermissionError(13, "Permission denied", str(folder))
++            return listing(folder)
++
++        with patch.object(Path, "iterdir", denied):
++            with pytest.raises(SessionError, match="Could not list .*Permission denied"):
++                manager.data_dir("1")
++            with pytest.raises(SessionError, match="Could not list"):
++                switcher.swap_accounts("1", "2")
++        accounts = switcher._get_sequence_data()["accounts"]
++        assert accounts["1"]["organizationUuid"] == "org-a"
++        assert not (one.parent / dm.LEGACY_OWNERS).exists()
++        assert self._folders(switcher) == {"org-a": one, "org-b": two}
++
++    def test_no_folders_at_all_is_not_a_listing_that_failed(self, manager, switcher):
++        assert not desktop.desktop_root(switcher.backup_dir).exists()
++        assert manager.data_dir("2") == self._named(switcher)
++        switcher.swap_accounts("1", "2")
++
++    def test_a_folder_that_is_no_accounts_stays_so_when_a_slot_comes_to_match(
++        self, manager, switcher
++    ):
++        """Two folders for the one account, neither with its slot number:
++        the move to slot 5 says nothing on whose the folder named 5 is."""
++        five, eight = (
++            self._legacy(switcher, f"{n}-account2_example.com") for n in "58"
++        )
++        assert manager.data_dir("2") == self._named(switcher)
++        switcher.move_account("2", "5")
++        assert manager.data_dir("5") == self._named(switcher)
++        record = json.loads((five.parent / dm.LEGACY_OWNERS).read_text())
++        assert record == {five.name: dm.NO_OWNER, eight.name: dm.NO_OWNER}
++        _, strays = switcher.desktop_windows()
++        assert strays == [five.name, eight.name]
++        # Giving it to the account is an edit of the record.
++        record[five.name] = self._named(switcher).name
++        (five.parent / dm.LEGACY_OWNERS).write_text(json.dumps(record))
++        assert manager.data_dir("5") == five
++
++    def test_a_folder_that_is_no_accounts_stays_so_when_the_other_account_goes(
++        self, manager, switcher
++    ):
++        """One folder and two accounts it could be either's: removing one
++        does not make it the other's."""
++        one, two = self._siblings(switcher)
++        shutil.rmtree(two)
++        stray = one.rename(one.with_name("7-shared_example.com"))
++        named = {
++            org: desktop.profile_dir(switcher.backup_dir, "shared@example.com", org)
++            for org in ("org-a", "org-b")
++        }
++        assert self._folders(switcher) == named
++        with patch.object(desktop, "ensure_closed"), \
++             patch.object(switcher, "_ensure_no_live_session"), \
++             patch.object(switcher, "_delete_account_credentials"):
++            switcher.remove_account("1", assume_yes=True)
++        assert self._folders(switcher) == {"org-b": named["org-b"]}
++        assert stray.is_dir()
++        assert json.loads((stray.parent / dm.LEGACY_OWNERS).read_text()) == {
++            stray.name: dm.NO_OWNER
++        }
++
++    def test_one_folder_under_another_number_is_still_the_accounts(
++        self, manager, switcher
++    ):
++        """The one folder with the email of the one account is told to be
++        its, and a slot change writes that down."""
++        stray = self._legacy(switcher, "8-account2_example.com")
++        switcher.move_account("2", "5")
++        assert manager.data_dir("5") == stray
++        assert json.loads((stray.parent / dm.LEGACY_OWNERS).read_text()) == {
++            stray.name: self._named(switcher).name
++        }
++
++    @pytest.mark.parametrize("broken", ["write", "read"])
++    def test_a_record_that_fails_stops_a_removal_before_anything_is_deleted(
++        self, manager, switcher, broken
++    ):
++        """Account 1 has a folder under the current naming, so nothing on
++        the way to deleting it reads the record."""
++        legacy = self._legacy(switcher)
++        named = self._named(switcher, "1")
++        named.mkdir(parents=True)
++        (named / "config.json").write_text("{}")
++        record = legacy.parent / dm.LEGACY_OWNERS
++        if broken == "read":
++            record.write_text("not json")
++        failing = OSError("read-only") if broken == "write" else None
++        with patch.object(desktop, "ensure_closed"), \
++             patch.object(switcher, "_ensure_no_live_session"), \
++             patch.object(switcher, "_delete_account_credentials") as deleted, \
++             patch.object(dm, "atomic_write_text", side_effect=failing or dm.atomic_write_text):
++            with pytest.raises(SessionError, match="Could not re(cord|ad)"):
++                switcher.remove_account("1", assume_yes=True)
++        deleted.assert_not_called()
++        assert named.is_dir() and legacy.is_dir()
++        assert "1" in switcher._get_sequence_data()["accounts"]
++
++    def test_a_record_that_only_loses_a_gone_folder_need_not_be_written(
++        self, manager, switcher
++    ):
++        """The removal deletes the folder first, and what is left to write
++        is the record without it."""
++        one, two = self._siblings(switcher)
++        switcher._pin_desktop_folders()
++        record = one.parent / dm.LEGACY_OWNERS
++        before = record.read_text()
++        shutil.rmtree(two)
++        with patch.object(dm, "atomic_write_text", side_effect=OSError("read-only")):
++            switcher._pin_desktop_folders()
++        assert record.read_text() == before
++        assert self._folders(switcher)["org-a"] == one
++
++    def test_no_record_is_kept_without_a_folder_from_the_earlier_release(
++        self, manager, switcher
++    ):
++        switcher.swap_accounts("1", "2")
++        assert not (desktop.desktop_root(switcher.backup_dir) / dm.LEGACY_OWNERS).exists()
++
++    @pytest.mark.parametrize("text", ["not json", "[]", '{"1-shared_example.com": 1}'])
++    def test_a_record_that_cannot_be_read_after_a_swap_stops_everything(
++        self, manager, switcher, text
++    ):
++        """After a swap the slot numbers in the names say the other
++        account, so without the record no folder is opened or deleted and
++        no slot number changes."""
++        one, two = self._siblings(switcher)
++        switcher.swap_accounts("1", "2")
++        record = one.parent / dm.LEGACY_OWNERS
++        record.write_text(text)
++        for number in "12":
++            with pytest.raises(SessionError, match=re.escape(str(record))):
++                manager.data_dir(number)
++        with pytest.raises(SessionError, match="Could not read"):
++            manager.open_window("1")
++        with patch.object(switcher, "_ensure_no_live_session"):
++            with pytest.raises(SessionError, match="Could not read"):
++                switcher.remove_account("1", assume_yes=True)
++        with pytest.raises(SessionError, match="Could not read"):
++            switcher.swap_accounts("1", "2")
++        assert one.is_dir() and two.is_dir()
++        assert record.read_text() == text
++        accounts = switcher._get_sequence_data()["accounts"]
++        assert accounts["1"]["organizationUuid"] == "org-b"
++        assert switcher.desktop_removal_note("1") is None
++
++    def test_a_record_written_again_from_what_the_refusal_says_recovers_a_swap(
++        self, manager, switcher
++    ):
++        """The refusal names what each entry must say, so the record can be
++        put back without going by the slot numbers, which after the swap
++        name the other account."""
++        one, two = self._siblings(switcher)
++        switcher.swap_accounts("1", "2")
++        record = one.parent / dm.LEGACY_OWNERS
++        record.write_text("not json")
++        names = {}
++        for number, org in (("2", "org-a"), ("1", "org-b")):
++            with pytest.raises(SessionError) as refusal:
++                manager.data_dir(number)
++            said = str(refusal.value)
++            names[org] = desktop.profile_name("shared@example.com", org)
++            assert f'For shared@example.com ({org}) that name is "{names[org]}"' in said
++            assert f"email are: {one.name}, {two.name}. Whose each of them is" in said
++            assert "Restore a copy of the file that is known to be right" in said
++            assert "Be sure of each folder's account before you write it" in said
++        record.write_text(json.dumps({one.name: names["org-a"], two.name: names["org-b"]}))
++        assert self._folders(switcher) == {"org-a": one, "org-b": two}
++        switcher.swap_accounts("1", "2")
++        assert self._folders(switcher) == {"org-a": one, "org-b": two}
++
++    def test_two_emails_that_read_alike_recover_a_swap_the_same_way(
++        self, manager, switcher
++    ):
++        """``a+b@x.co`` and ``a_b@x.co`` share a slug, so their folders
++        differ in the slot number alone, as two organisations of one email
++        do."""
++        data = switcher._get_sequence_data()
++        data["accounts"]["1"]["email"] = "a+b@x.co"
++        data["accounts"]["2"]["email"] = "a_b@x.co"
++        switcher._write_json(switcher.sequence_file, data)
++        one, two = (self._legacy(switcher, f"{n}-a_b_x.co") for n in "12")
++
++        def folders():
++            accounts = switcher._get_sequence_data()["accounts"]
++            return {r["email"]: switcher._desktop_dir(r) for r in accounts.values()}
++
++        switcher.swap_accounts("1", "2")
++        assert folders() == {"a+b@x.co": one, "a_b@x.co": two}
++        record = one.parent / dm.LEGACY_OWNERS
++        record.write_text("not json")
++        names = {}
++        for number, email in (("2", "a+b@x.co"), ("1", "a_b@x.co")):
++            with pytest.raises(SessionError) as refusal:
++                manager.data_dir(number)
++            names[email] = desktop.profile_name(email, "")
++            assert f'For {email} that name is "{names[email]}"' in str(refusal.value)
++        record.write_text(
++            json.dumps({one.name: names["a+b@x.co"], two.name: names["a_b@x.co"]})
++        )
++        assert folders() == {"a+b@x.co": one, "a_b@x.co": two}
++
++    @pytest.mark.parametrize("emails", [None, ("a+b@x.co", "a_b@x.co")])
++    def test_without_the_record_a_swap_hands_each_account_the_others_folder(
++        self, manager, switcher, emails
++    ):
++        """Why the refusal does not offer deleting the record: the slot
++        number then decides, for one email in two organisations and for
++        two emails that read alike."""
++        one, two = self._siblings(switcher)
++        if emails:
++            data = switcher._get_sequence_data()
++            for number, email in zip("12", emails):
++                data["accounts"][number]["email"] = email
++            switcher._write_json(switcher.sequence_file, data)
++            one, two = (self._legacy(switcher, f"{n}-a_b_x.co") for n in "12")
++        switcher.swap_accounts("1", "2")
++        (one.parent / dm.LEGACY_OWNERS).unlink()
++        assert self._folders(switcher) == {"org-a": two, "org-b": one}
++
++    def test_a_record_that_cannot_be_read_leaves_other_accounts_alone(
++        self, manager, switcher
++    ):
++        """Only an account with a folder from the earlier release needs
++        the record."""
++        legacy = self._legacy(switcher)
++        (legacy.parent / dm.LEGACY_OWNERS).write_text("not json")
++        assert manager.data_dir("1") == self._named(switcher, "1")
++        with pytest.raises(SessionError, match="write it again") as refusal:
++            manager.data_dir("2")
++        said = str(refusal.value)
++        assert f'"{self._named(switcher).name}"' in said and legacy.name in said
++        assert "deleting" not in said.lower() and "delete it" not in said.lower()
++        (legacy.parent / dm.LEGACY_OWNERS).unlink()
++        assert manager.data_dir("2") == legacy
++
++    def test_the_list_shows_it_as_the_accounts_window_and_not_a_stray(
++        self, manager, switcher, stock
++    ):
++        legacy = self._legacy(switcher)
++        rows, strays = switcher.desktop_windows()
++        assert strays == []
++        row = {r["number"]: r for r in rows}["2"]
++        assert (row["folder"], row["used"], row["open"]) == (legacy, True, False)
++
++    def test_a_copy_the_earlier_release_started_reads_as_its_open_window(
++        self, manager, switcher, stock, monkeypatch
++    ):
++        legacy = self._legacy(switcher)
++        monkeypatch.setattr(
++            desktop, "_process_list",
++            lambda: [(7, f"{APP} --user-data-dir={legacy}")],
++        )
++        rows, _ = switcher.desktop_windows()
++        assert {r["number"]: r["open"] for r in rows} == {"1": False, "2": True}
++        assert manager.window_pid(legacy) == 7
++
++    def test_opening_starts_on_it_and_it_is_no_first_use(
++        self, manager, switcher, stock, monkeypatch
++    ):
++        legacy = self._legacy(switcher)
++        started = []
++        monkeypatch.setattr(desktop, "_start", lambda profile: started.append(profile))
++        monkeypatch.setattr(desktop, "_wait_for", lambda check, *a, **kw: [7])
++        with patch.object(manager, "sync_shared_state") as shared:
++            result = manager.open_window("2")
++        assert started == [legacy]
++        assert (result.started, result.first_use) == (True, False)
++        assert shared.call_args.args == (legacy, "2")
++        assert not self._named(switcher).exists()
++
++    def test_delete_removes_it(self, manager, switcher, stock, monkeypatch, capsys):
++        legacy = self._legacy(switcher)
++        monkeypatch.setattr("builtins.input", lambda _prompt: "y")
++        cli._desktop_command(["2", "--delete"])
++        assert not legacy.exists()
++        assert str(legacy) in _plain(capsys.readouterr().out)
++
++    def test_removing_the_account_names_and_removes_it(
++        self, manager, switcher, stock
++    ):
++        legacy = self._legacy(switcher)
++        assert "Claude Desktop folder" in switcher.desktop_removal_note("2")
++        record = switcher._get_sequence_data()["accounts"]["2"]
++        assert switcher._desktop_dir(record) == legacy
++        assert desktop.remove_profile(switcher._desktop_dir(record)) is True
++        assert not legacy.exists()
++
++    def test_the_session_sync_and_the_environments_see_it(
++        self, manager, switcher, stock
++    ):
++        from claude_swap import desktop_envs
++
++        legacy = self._legacy(switcher)
++        stock.mkdir(parents=True)
++        seen = []
++        with patch.object(
++            desktop_index, "sync_worktrees",
++            side_effect=lambda files, leased: seen.extend(f.path.parent for f in files) or 0,
++        ), patch.object(desktop_index, "sync_notes", return_value=0):
++            manager.sync_session_index()
++        assert seen == [stock, legacy]
++        database = desktop_envs.leveldb_dir(legacy)
++        database.mkdir(parents=True)
++        (database / "CURRENT").write_text("MANIFEST-000001\n")
++        assert [h.data_dir for h in desktop_envs.account_homes(manager, "2")] == [legacy]
++
++
+ class TestSettings:
+     def test_share_sessions_round_trip(self, tmp_path):
+         assert load_desktop_settings(tmp_path).share_sessions is True

@@ -19,100 +19,19 @@ again before the registries, since syncing the records can take a while.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
-diff --git a/src/claude_swap/desktop.py b/src/claude_swap/desktop.py
-index d08090eef7d0b6deade862804d41ed922d7d1b9e..bf9b7d5a21c58ecd60302909e43d646b2e5443c9 100644
---- a/src/claude_swap/desktop.py
-+++ b/src/claude_swap/desktop.py
-@@ -830,7 +830,9 @@ class DesktopManager:
+diff --git a/docs/desktop.md b/docs/desktop.md
+index 09381dc53ee8777f9e46510ea73218439071513b..10211a4c8305d5cc1314756e038030c899b18345 100644
+--- a/docs/desktop.md
++++ b/docs/desktop.md
+@@ -65,7 +65,7 @@ Conversations started in the VS Code extension can be opened from a window's Cod
  
-     def sync_session_index(self) -> int:
-         """Copy Code tab session records between every account's index so
--        each window lists the same sessions (``desktop_index.sync``).
-+        each window lists the same sessions (``desktop_index.sync``), then
-+        the worktree registries and side-session notes, so a session resumed
-+        in another window keeps its worktree and its side sessions' notes.
+ The Code tab's own list of conversations is kept per account. The app keeps it in its data folder, filed by account, with its local agent-mode state and its Spaces keys. cswap links those three folders (`claude-code-sessions`, `local-agent-mode-sessions`, `spaces-present`) from your normal app's data folder into each account's folder right before it starts a window, so an account's window and the normal app signed in to that account keep them in one place. What an account's folder had collected on its own is merged into the normal app's copy first: identical files are dropped, and a file that differs is kept under `history-conflicts/` in the backup directory. `cswap config set desktop.shareSessions false` turns this off, and the next start of a window removes its links.
  
-         Covers the account the stock app is signed in as and every account
-         whose profile exists; returns how many files changed. Does nothing
-@@ -862,38 +864,56 @@ class DesktopManager:
-             else:
-                 continue
-             dirs.append((path, profile, own))
--        if len(dirs) < 2:
--            return 0
-         profiles = self.switcher.backup_dir / DESKTOP_DIRNAME
-         windows = [stock] + sorted(
-             d for d in (profiles.iterdir() if profiles.is_dir() else []) if d.is_dir()
-         )
-+        if len(windows) < 2:
-+            return 0
-         state = profiles / SESSION_SYNC_STATE
-+        changes = 0
-+
-+        def open_windows() -> dict[Path, bool]:
-+            return {w: self._window_open(w, stock) for w in windows}
-+
-         try:
--            # The lock is taken before the windows are looked at: what
--            # another sync or ``open`` did while this one waited is then
--            # already in what it reads.
-+            # One lock for the whole pass, taken before the windows are
-+            # looked at: what another sync or ``open`` did while this one
-+            # waited is then already in what it reads.
-             with desktop_index.lock(state):
--                live = {w: self._window_open(w, stock) for w in windows}
--                # The stock app and the account's own window both save into
--                # the index of the account they are signed in as; with its
--                # account unknown the stock app may be saving into any of
--                # them.
--                anywhere = live[stock] and not stock_known
--                return desktop_index.sync(
--                    [
--                        desktop_index.IndexDir(
--                            path, profile,
--                            live[profile] or live.get(own, False) or anywhere,
--                        )
--                        for path, profile, own in dirs
--                    ],
--                    [w / desktop_index.SCRATCH for w in windows],
--                    state,
-+                live = open_windows()
-+                if len(dirs) >= 2:
-+                    scratch = [w / desktop_index.SCRATCH for w in windows]
-+                    # The stock app and the account's own window both save
-+                    # into the index of the account they are signed in as;
-+                    # with its account unknown the stock app may be saving
-+                    # into any of them.
-+                    anywhere = live[stock] and not stock_known
-+                    changes += desktop_index.sync(
-+                        [
-+                            desktop_index.IndexDir(
-+                                path, profile,
-+                                live[profile] or live.get(own, False) or anywhere,
-+                            )
-+                            for path, profile, own in dirs
-+                        ],
-+                        scratch, state,
-+                    )
-+                leased = desktop_index.leases([path for path, _, _ in dirs])
-+                # Read again: the records above can take a while, and a
-+                # window opened meanwhile has loaded its registry.
-+                live = open_windows()
-+
-+                def per_window(name: str) -> list[desktop_index.WindowFile]:
-+                    return [desktop_index.WindowFile(w / name, live[w]) for w in windows]
-+
-+                changes += desktop_index.sync_worktrees(
-+                    per_window(desktop_index.WORKTREE_REGISTRY), leased
-                 )
-+                changes += desktop_index.sync_notes(per_window(desktop_index.SIDE_NOTES))
-         except (OSError, LockError) as exc:
-             print(dimmed(f"  not syncing Code tab sessions: {exc}"))
--            return 0
-+        return changes
+-The app lists only the conversations filed under the account it is signed in to, so cswap also copies the Code tab's conversation records between the accounts: every window, and the normal app, lists the same conversations. The newest copy of a record wins, and a conversation deleted in one window is deleted from the others. A window reads its list when it starts, so what another window saved shows after the next start (`cswap desktop --restart 2`). While a window is open its list only gains the records it lacks; a change to a record it already has, or a deletion, reaches it the next time cswap starts a window and finds that one closed.
++The app lists only the conversations filed under the account it is signed in to, so cswap also copies the Code tab's conversation records between the accounts: every window, and the normal app, lists the same conversations. The newest copy of a record wins, and a conversation deleted in one window is deleted from the others. A window reads its list when it starts, so what another window saved shows after the next start (`cswap desktop --restart 2`). While a window is open its list only gains the records it lacks; a change to a record it already has, or a deletion, reaches it the next time cswap starts a window and finds that one closed. Each window's list of git worktrees and its side-session notes are brought up to date the same way, so a conversation resumed in another account's window keeps its worktree.
  
-     def _window_open(self, window: Path, stock: Path) -> bool:
-         """Is a window open on the profile ``window``? The session sync
+ The terminal does list them: `claude --resume` in the project's folder shows a conversation that was started in a desktop window (seen with Claude Code 2.1.337). To pick one up under another account you can try `cswap run 2 -- --resume`. Opening one that way was not tried.
+ 
 diff --git a/src/claude_swap/desktop_index.py b/src/claude_swap/desktop_index.py
 index 1dcfec38a1497aa42bcd17e72307ae6c1d65d836..59ae42281b101f8fa530d87cb83ba9ea4e341746 100644
 --- a/src/claude_swap/desktop_index.py
@@ -336,13 +255,75 @@ index 1dcfec38a1497aa42bcd17e72307ae6c1d65d836..59ae42281b101f8fa530d87cb83ba9ea
 +                with contextlib.suppress(OSError):
 +                    os.unlink(tmp)
 +    return changes
-diff --git a/tests/test_desktop.py b/tests/test_desktop.py
-index 4efe8e4e8d1dfc94f689e8d5134fc43e33e6ff9c..e92bd1e7c3c20584d6b0d4e92b3a22921cf5fdda 100644
---- a/tests/test_desktop.py
-+++ b/tests/test_desktop.py
-@@ -860,6 +860,19 @@ class TestSharedState:
-             manager.sync_session_index()
-         assert held and all(held)
+diff --git a/src/claude_swap/desktop_manager.py b/src/claude_swap/desktop_manager.py
+index 338b99992b4acb883e988e8e31279a5571e4760e..f58e3f3599a4019e9d65eda38e39f5376a54a11c 100644
+--- a/src/claude_swap/desktop_manager.py
++++ b/src/claude_swap/desktop_manager.py
+@@ -20,7 +20,8 @@ The Code tab lists ``claude-code-sessions/<account uuid>/<org uuid>/`` of
+ the signed-in account only, so sharing the folder alone still shows each
+ account its own sessions. ``sync_session_index`` copies the session records
+ between the accounts' directories (``desktop_index.py``), so every window
+-lists the same sessions.
++lists the same sessions, and brings each window's worktree registry and
++side-session notes up to date with the others'.
+ 
+ **Closing.** The copy to close is found by the ``--user-data-dir=<folder>``
+ argument its processes carry (``chromium.py``): the main process is asked to
+@@ -367,7 +368,9 @@ class DesktopManager:
+ 
+     def sync_session_index(self) -> int:
+         """Copy Code tab session records between every account's index so
+-        each window lists the same sessions (``desktop_index.sync``).
++        each window lists the same sessions (``desktop_index.sync``), then
++        the worktree registries and side-session notes, so a session resumed
++        in another window keeps its worktree and its side sessions' notes.
+ 
+         Covers the account the normal app is signed in as and every account
+         whose data folder exists; returns how many files changed. Does
+@@ -413,12 +416,16 @@ class DesktopManager:
+             return 0
+         state = folders / SESSION_SYNC_STATE
+         changes = 0
++
++        def open_windows() -> dict[Path, bool]:
++            return {w: self._window_open(w) for w in windows}
++
+         try:
+             # One lock for the whole pass, taken before the windows are
+             # looked at: what another sync or a start did while this one
+             # waited is then already in what it reads.
+             with desktop_index.lock(state):
+-                live = {w: self._window_open(w) for w in windows}
++                live = open_windows()
+                 if len(dirs) >= 2:
+                     scratch = [w / desktop_index.SCRATCH for w in windows]
+                     # The normal app and the account's own window both save
+@@ -440,6 +447,18 @@ class DesktopManager:
+                         ],
+                         scratch, state,
+                     )
++                leased = desktop_index.leases([path for path, _, _ in dirs])
++                # Read again: the records above can take a while, and a
++                # window opened meanwhile has loaded its registry.
++                live = open_windows()
++
++                def per_window(name: str) -> list[desktop_index.WindowFile]:
++                    return [desktop_index.WindowFile(w / name, live[w]) for w in windows]
++
++                changes += desktop_index.sync_worktrees(
++                    per_window(desktop_index.WORKTREE_REGISTRY), leased
++                )
++                changes += desktop_index.sync_notes(per_window(desktop_index.SIDE_NOTES))
+         except (OSError, LockError) as exc:
+             print(dimmed(f"  not syncing Code tab sessions: {exc}"))
+         return changes
+diff --git a/tests/test_desktop_manager.py b/tests/test_desktop_manager.py
+index e27066b0442dba01996f2df24a8681538e30c121..0b98facb1bebce4f1f275a362cae0d2b4142069b 100644
+--- a/tests/test_desktop_manager.py
++++ b/tests/test_desktop_manager.py
+@@ -1044,6 +1044,201 @@ class TestSharedState:
+         assert {n: (two / n).read_text() for n in before} == before
+         assert {p.name: p.read_text() for p in (pretty, gone, folder)} == before
  
 +    def test_a_window_opened_while_records_sync_keeps_its_registry(
 +        self, manager, index, stock, tmp_path
@@ -353,17 +334,10 @@ index 4efe8e4e8d1dfc94f689e8d5134fc43e33e6ff9c..e92bd1e7c3c20584d6b0d4e92b3a2292
 +        before = theirs.read_text()
 +        # Closed when the records sync starts, open by the time they are done.
 +        answers = iter([False, False])
-+        with patch.object(manager, "_window_open", side_effect=lambda w, s: next(answers, w == data_dir)):
++        with patch.object(manager, "_window_open", side_effect=lambda w: next(answers, w == data_dir)):
 +            manager.sync_session_index()
 +        assert theirs.read_text() == before
 +
-     def _three(self, tmp_path):
-         dirs = [tmp_path / name for name in "abc"]
-         for d in dirs:
-@@ -1096,6 +1109,188 @@ class TestSharedState:
-         assert manager.sync_session_index() == 1
-         assert (two / "local_b.json").read_text() == "b"
- 
 +    def _registry(self, profile, worktrees, **extra):
 +        path = profile / desktop_index.WORKTREE_REGISTRY
 +        path.write_text(json.dumps({"schemaVersion": 2, **extra, "worktrees": worktrees}, indent="\t"))
@@ -442,7 +416,7 @@ index 4efe8e4e8d1dfc94f689e8d5134fc43e33e6ff9c..e92bd1e7c3c20584d6b0d4e92b3a2292
 +        entry = self._worktree(tmp_path, "wt-a", "local_s")
 +        self._registry(stock, {"wt-a": entry}, originPins={"k": 1})
 +        made = data_dir / desktop_index.WORKTREE_REGISTRY
-+        with patch.object(desktop, "running_pids", return_value=[7]):
++        with patch.object(desktop, "_copy_on", return_value=[7]):
 +            manager.sync_session_index()
 +        assert json.loads(made.read_text()) == {"schemaVersion": 2, "worktrees": {"wt-a": entry}}
 +        assert b"\r" not in made.read_bytes()
@@ -455,7 +429,7 @@ index 4efe8e4e8d1dfc94f689e8d5134fc43e33e6ff9c..e92bd1e7c3c20584d6b0d4e92b3a2292
 +        mine = self._registry(stock, {"wt-a": self._worktree(tmp_path, "wt-a", "local_s")})
 +        theirs = self._registry(data_dir, {"wt-b": self._worktree(tmp_path, "wt-b", "local_t")})
 +        before = theirs.read_text()
-+        with patch.object(desktop, "running_pids", return_value=[7]):
++        with patch.object(desktop, "_copy_on", return_value=[7]):
 +            manager.sync_session_index()
 +        assert theirs.read_text() == before
 +        assert set(json.loads(mine.read_text())["worktrees"]) == {"wt-a", "wt-b"}
@@ -512,7 +486,7 @@ index 4efe8e4e8d1dfc94f689e8d5134fc43e33e6ff9c..e92bd1e7c3c20584d6b0d4e92b3a2292
 +        os.utime(notes / "old.md", ns=(1, 2_000_000_000))
 +        (notes / "new.md").write_text("new")
 +        copies = data_dir / desktop_index.SIDE_NOTES / "local_p"
-+        with patch.object(desktop, "running_pids", return_value=[7]):
++        with patch.object(desktop, "_copy_on", return_value=[7]):
 +            manager.sync_session_index()
 +        assert (copies / "new.md").read_text() == "new"
 +        assert (copies / "old.md").read_text() == "first"
@@ -546,6 +520,6 @@ index 4efe8e4e8d1dfc94f689e8d5134fc43e33e6ff9c..e92bd1e7c3c20584d6b0d4e92b3a2292
 +        manager.sync_session_index()
 +        assert note.read_text() == "second"
 +
-     def test_the_only_org_dir_stands_in_for_an_unknown_org(self, manager, index):
-         manager.switcher._get_sequence_data()["accounts"]["2"]["organizationUuid"] = ""
-         (index / "uuid-2" / "personal").mkdir(parents=True)
+ 
+ class TestStock:
+     def test_data_folder_per_platform(self, tmp_path, monkeypatch):

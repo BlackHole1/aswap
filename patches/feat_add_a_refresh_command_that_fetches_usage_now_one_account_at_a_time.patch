@@ -27,13 +27,13 @@ Rows are labelled like `list`'s, the organization tag following
 `ui.orgTag`.
 
 diff --git a/src/claude_swap/cli.py b/src/claude_swap/cli.py
-index e6c02594c4fdf0335f6fad087a5336200b22a2d3..b93c50c40cc9ec649dd2de1e83e27f048587f7f7 100644
+index 7de59afcfc6dcc32b6b8f002ad2bf0d0072fbfed..62fd509d4124d3fe264f49e24fe6b199c0bd41b8 100644
 --- a/src/claude_swap/cli.py
 +++ b/src/claude_swap/cli.py
-@@ -402,6 +402,46 @@ def _unmap_command(argv: list[str]) -> None:
-         sys.exit(130)
- 
- 
+@@ -708,6 +708,44 @@ def _print_tokens_report(hours: float, totals: dict, prompts: list) -> None:
+         "Only this computer is visible; claude.ai or other machines on the "
+         "same accounts are not."
+     ))
 +def _refresh_command(argv: list[str]) -> None:
 +    """Handle `cswap refresh [num|email ...]` — fetch usage now.
 +
@@ -72,37 +72,35 @@ index e6c02594c4fdf0335f6fad087a5336200b22a2d3..b93c50c40cc9ec649dd2de1e83e27f04
 +        sys.exit(1)
 +    if code:
 +        sys.exit(code)
-+
-+
- def _unclaimed_command(argv: list[str]) -> None:
-     """Handle `cswap unclaimed [--purge ID]` — inspect or drop a stash row.
  
-@@ -1471,6 +1511,9 @@ def main() -> None:
-     if argv and argv[0] == "unclaimed":
-         _unclaimed_command(argv[1:])
+ 
+ def _unclaimed_command(argv: list[str]) -> None:
+@@ -2043,6 +2081,9 @@ def main() -> None:
+     if argv and argv[0] == "tokens":
+         _tokens_command(argv[1:])
          return
 +    if argv and argv[0] == "refresh":
 +        _refresh_command(argv[1:])
 +        return
-     if argv and argv[0] == "alias":
-         _alias_command(argv[1:])
+     if argv and argv[0] == "desktop":
+         _desktop_command(argv[1:])
          return
-@@ -1507,6 +1550,7 @@ Commands:
+@@ -2082,6 +2123,7 @@ Commands:
    %(prog)s help                       show this help
    %(prog)s list                       list managed accounts
    %(prog)s status                     show current account
 +  %(prog)s refresh [num|email ...]    fetch usage now, ignoring the poll schedule
    %(prog)s switch                     rotate to the next account
    %(prog)s switch <num|email>         switch to a specific account
-   %(prog)s add                        add the current account
+   %(prog)s add                        add the account Claude Code is signed in as
 diff --git a/src/claude_swap/switcher.py b/src/claude_swap/switcher.py
-index 8a62953c5b843003f7cd6e7b37ab667837681ecf..75ddfc6d5d9667bd21e0e5d0493b6fae9f0c79e9 100644
+index 5a839aa7f31999742d1a432c3baf970a0f3b726e..4a2878660053bd915361eb07c7731399a10c58ba 100644
 --- a/src/claude_swap/switcher.py
 +++ b/src/claude_swap/switcher.py
-@@ -391,6 +391,72 @@ def _usage_entry_lines(
-     return out
- 
- 
+@@ -540,6 +540,72 @@ def _bar_row_widths(
+         labels.append(login_row[0])
+         tails.append(len(login_row[1]))
+     return labels, tails
 +def _deadline_note(ts: float) -> str | None:
 +    """"02:07 (in 52m)" for an absolute epoch deadline, in local time; None
 +    for one no clock can show (an absurd ``Retry-After`` overflows it)."""
@@ -118,7 +116,9 @@ index 8a62953c5b843003f7cd6e7b37ab667837681ecf..75ddfc6d5d9667bd21e0e5d0493b6fae
 +
 +
 +def _refresh_outcome_lines(
-+    entry: UsageEntry, record: FetchRecord | None
++    entry: UsageEntry,
++    record: FetchRecord | None,
++    account_num: str | int | None = None,
 +) -> tuple[list[str], bool]:
 +    """Styled lines for one account after a forced refresh, and whether the
 +    refresh succeeded.
@@ -131,12 +131,12 @@ index 8a62953c5b843003f7cd6e7b37ab667837681ecf..75ddfc6d5d9667bd21e0e5d0493b6fae
 +    process holds the fetch lease this instant.
 +    """
 +    if record is not None and record.error is None and record.sentinel is None:
-+        return _usage_entry_lines(entry), True
++        return _usage_entry_lines(entry, account_num=account_num), True
 +    if record is None and entry.sentinel is None:
 +        headline = "not refreshed — another cswap process is fetching this account; run again in a moment"
 +    elif record is None or record.sentinel is not None:
 +        sentinel = entry.sentinel or record.sentinel or ""
-+        headline = SENTINEL_NOTES.get(sentinel, sentinel)
++        headline = sentinel_note(sentinel, account_num)
 +    elif record.error == "http-429":
 +        # ``Retry-After: 0`` on a 429 is the endpoint's saturated-budget
 +        # edge, not "retry now": the store waits its own backoff there
@@ -167,12 +167,10 @@ index 8a62953c5b843003f7cd6e7b37ab667837681ecf..75ddfc6d5d9667bd21e0e5d0493b6fae
 +    if last_seen is not None and entry.sentinel != USAGE_API_KEY:
 +        out.append(f"{dimmed('└')} {muted(last_seen)}")
 +    return out, False
-+
-+
+ 
+ 
  def _label_token_status(source: str, credentials: str) -> str | None:
-     """Return ``oauth.build_token_status`` relabelled by credential source."""
-     status = oauth.build_token_status(credentials)
-@@ -6075,9 +6141,17 @@ class ClaudeAccountSwitcher:
+@@ -6878,9 +6944,17 @@ class ClaudeAccountSwitcher:
          fetch: set[str] | None = None,
          *,
          scheduled: bool = False,
@@ -190,15 +188,15 @@ index 8a62953c5b843003f7cd6e7b37ab667837681ecf..75ddfc6d5d9667bd21e0e5d0493b6fae
          ``fetch=None`` (on-demand callers: ``--list``/``--status``/switch
          strategies, dashboards) makes every account a candidate but respects
          the persisted poll plans; the auto engine passes an explicit set whose
-@@ -6151,6 +6225,7 @@ class ClaudeAccountSwitcher:
-                 identities,
+@@ -6973,6 +7047,7 @@ class ClaudeAccountSwitcher:
                  respect_plans=False,
                  repair_overslept=scheduled,
+                 struck_ok=struck_ok,
 +                force=force,
              )
          # An expired ACTIVE credential that cannot reach the fetch path (and
          # its locked refresh) this tick — failure backoff, a concurrent
-@@ -6187,6 +6262,8 @@ class ClaudeAccountSwitcher:
+@@ -7013,6 +7088,8 @@ class ClaudeAccountSwitcher:
              accepted_records = {
                  num: record for num, record in records.items() if num in accepted
              }
@@ -207,10 +205,10 @@ index 8a62953c5b843003f7cd6e7b37ab667837681ecf..75ddfc6d5d9667bd21e0e5d0493b6fae
              for num, record in accepted_records.items():
                  if record.sentinel is not None:
                      sentinels[num] = record.sentinel
-@@ -6769,6 +6846,69 @@ class ClaudeAccountSwitcher:
-         except Exception:
-             self._logger.debug("Failed to detect running instances", exc_info=True)
- 
+@@ -7875,6 +7952,68 @@ class ClaudeAccountSwitcher:
+             tails.extend(block_tails)
+         layout = list_view.make_layout(indent, threshold, weekly_threshold, labels, tails)
+         return layout if layout.fits else None
 +    def refresh_usage(self, identifiers: list[str] | None = None) -> int:
 +        """``cswap refresh [num|email ...]``: fetch usage for the given accounts
 +        (default: all) right now, and say per account what came back.
@@ -266,25 +264,24 @@ index 8a62953c5b843003f7cd6e7b37ab667837681ecf..75ddfc6d5d9667bd21e0e5d0493b6fae
 +            entries = self._collect_usage_entries(
 +                [by_num[num]], fetch={num}, force=True, records_out=records
 +            )
-+            lines, ok = _refresh_outcome_lines(entries[num], records.get(num))
++            lines, ok = _refresh_outcome_lines(entries[num], records.get(num), num)
 +            failed += 0 if ok else 1
 +            for line in lines:
 +                print(f"     {line}")
 +            if i < len(selected) - 1:
 +                print()
 +        return 1 if failed else 0
-+
+ 
      def _active_account_usage(
-         self, account_num: str, current_email: str, org_uuid: str
-     ) -> tuple[UsageEntry, float | None]:
+         self,
 diff --git a/src/claude_swap/usage_store.py b/src/claude_swap/usage_store.py
-index 1fb28e95cff2695460d6f021d3e847ee2b983067..6a839088606c9182dff2175f6382d75ddfd91e4b 100644
+index 42dd2bc9cfe58fab1b571eb5391e0881160d1e8f..22dab00083c8a30293f5c863bf297c931e49700d 100644
 --- a/src/claude_swap/usage_store.py
 +++ b/src/claude_swap/usage_store.py
-@@ -1060,10 +1060,18 @@ class UsageStore:
-         *,
+@@ -1062,10 +1062,18 @@ class UsageStore:
          respect_plans: bool,
          repair_overslept: bool = False,
+         struck_ok: Iterable[str] = (),
 +        force: bool = False,
      ) -> dict[str, str]:
          """Atomically win the right to fetch: re-check eligibility and stamp
@@ -300,30 +297,25 @@ index 1fb28e95cff2695460d6f021d3e847ee2b983067..6a839088606c9182dff2175f6382d75d
          Deciding eligibility on a lock-free :meth:`entries` read and then
          claiming separately lets two collectors both pass the check and both
          fetch; the re-check under the lock closes that window. Eligibility:
-@@ -1099,7 +1107,7 @@ class UsageStore:
-                 else:
-                     assert isinstance(row, dict)
-                     if not _row_eligible(
--                        row, now, respect_plans, repair_overslept
-+                        row, now, respect_plans, repair_overslept, force=force
+@@ -1113,6 +1121,7 @@ class UsageStore:
+                         respect_plans,
+                         repair_overslept,
+                         struck_ok=num in struck_ok,
++                        force=force,
                      ):
                          continue
                  claim_id = uuid.uuid4().hex
-@@ -1332,24 +1340,30 @@ def _num_or_none(value: object) -> float | None:
- 
- 
- def _row_eligible(
--    row: dict, now: float, respect_plans: bool, repair_overslept: bool = False
-+    row: dict,
-+    now: float,
-+    respect_plans: bool,
-+    repair_overslept: bool = False,
+@@ -1388,24 +1397,27 @@ def _row_eligible(
+     repair_overslept: bool = False,
+     *,
+     struck_ok: bool = False,
 +    force: bool = False,
  ) -> bool:
      """Fetch eligibility of a stored row, evaluated under the write lock
--    (see :meth:`UsageStore.reserve` for the two caller modes)."""
-+    (see :meth:`UsageStore.reserve` for the caller modes)."""
-     if int(row.get("authDeadStrikes") or 0) >= AUTH_DEAD_STRIKES:
+-    (see :meth:`UsageStore.reserve` for the two caller modes and
++    (see :meth:`UsageStore.reserve` for the caller modes and
+     ``struck_ok``)."""
+     if not struck_ok and int(row.get("authDeadStrikes") or 0) >= AUTH_DEAD_STRIKES:
          return False
 -    backoff_until = _num_or_none(row.get("backoffUntil"))
 -    if backoff_until is not None and now < backoff_until:
@@ -591,13 +583,13 @@ index 0000000000000000000000000000000000000000..f4a91fcbca0ac380c032da2a4188d693
 +            cli.main()
 +        assert "refresh [num|email ...]" in capsys.readouterr().out
 diff --git a/tests/test_usage_store.py b/tests/test_usage_store.py
-index 5178a9a61d46af5e621e542c2c845612cfae925e..24a2c8aa988d79fe56210b5557307e9e4c0b3bd2 100644
+index ab835e89737416ca413d48cb7a5cf7c1279814ad..45f4ec0fdae1dfb824167f04c65daa230960b197 100644
 --- a/tests/test_usage_store.py
 +++ b/tests/test_usage_store.py
-@@ -1398,6 +1398,36 @@ class TestReserve:
-         assert store.reserve(["1"], IDENT, respect_plans=True) == {}
-         assert store.reserve(["1"], IDENT, respect_plans=False) == {}
- 
+@@ -1480,6 +1480,35 @@ class TestReserve:
+         ) == {"1"}
+         # A second collector meets the first one's lease.
+         assert store.reserve(["1"], IDENT, respect_plans=False, struck_ok={"1"}) == {}
 +    def test_force_ignores_freshness_plan_and_backoff(self, store, clock):
 +        """``cswap refresh``: fresh, not-yet-due, and backing-off rows are all
 +        fetchable on demand; the row still gets a fencing claim."""
@@ -627,7 +619,6 @@ index 5178a9a61d46af5e621e542c2c845612cfae925e..24a2c8aa988d79fe56210b5557307e9e
 +        # Another collector's live lease on slot 2 is never stolen.
 +        assert set(store.reserve(["2"], IDENT, respect_plans=True)) == {"2"}
 +        assert store.reserve(["2"], IDENT, respect_plans=False, force=True) == {}
-+
+ 
      def test_unknown_row_and_identity_mismatch_win(self, store, clock):
          assert set(store.reserve(["1"], IDENT, respect_plans=True)) == {"1"}
-         # Slot reused by a different account: the old row is invisible and

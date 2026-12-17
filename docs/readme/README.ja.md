@@ -44,7 +44,7 @@ aswap unlink  # ランチャーを削除
 
 ### アカウントごとに Claude Desktop のウィンドウを開く
 
-Claude Desktop が保持できるログインは一度に 1 つだけです。`cswap desktop 2` はアカウント 2 を専用のウィンドウと専用のログインで開き、`cswap desktop --all` はすべてのアカウントを開きます。Claude Desktop 本体がログインしているアカウントは、そのアプリ自体をウィンドウとして使います。Windows でユーザー単位のインストールと MSIX パッケージの両方がある場合、そのアプリはユーザー単位のインストールです。各ウィンドウの Code タブには同じローカルセッションが表示されますが、即時ではありません。cswap はウィンドウを開いたときとメニューバーの更新ごとにセッションをウィンドウ間でコピーし、すでに開いているウィンドウには `cswap desktop --restart 2` の後に表示されます。この方式は [guise](https://github.com/siddhjagani/guise) にならったものです。
+Claude Desktop が保持できるログインは一度に 1 つだけです。`cswap desktop 2` はアカウント 2 を専用のウィンドウと専用のログインで開きます。このコマンドは上流のものです。aswap はそこに次の機能を追加します。`cswap desktop --all` はすべてのアカウントを開き、`--quit` と `--restart` はウィンドウを閉じたり再起動したりし、メニューバーにもウィンドウが一覧表示されます。Claude Desktop 本体がログインしているアカウントは、そのアプリ自体をウィンドウとして使います。Windows でユーザー単位のインストールと MSIX パッケージの両方がある場合、そのアプリはユーザー単位のインストールです。各ウィンドウの Code タブには同じローカルセッションが表示されますが、即時ではありません。cswap はウィンドウを開いたときとメニューバーの更新ごとにセッションをウィンドウ間でコピーし、すでに開いているウィンドウには `cswap desktop --restart 2` の後に表示されます。この方式は [guise](https://github.com/siddhjagani/guise) にならったものです。
 
 <img src="../images/cswap-desktop.png" alt="cswap desktop --all opening one Claude Desktop window per account, then cswap desktop listing both as open" width="820">
 
@@ -62,23 +62,29 @@ Claude in Chrome は、`cswap switch` で選んだアカウントではなく、
 
 ### バグ修正
 
-- **古いアカウント設定。** `~/.claude.json` がまだアカウント B を指しているのに、キーチェーンにはアカウント A のトークンがある場合、上流は A への再ログインを求め、B の更新を止めてしまいます。aswap は、現在有効なトークンを持つアカウントに従います。
 - **バージョンとアップグレード。** `--version`、更新チェック、`upgrade` は `claude-swap` パッケージを前提にハードコードされています。aswap はインストール元のパッケージを使います。
 - **以前の履歴設定。** 以前の aswap は、履歴をアカウントごとに分ける選択を `session.shareHistory` に保存していました。上流は `run.shareHistory` しか読まず、デフォルトで履歴を共有するため、その選択が無視されて履歴が統合されてしまいます。aswap は古いキーも引き続き尊重します。
+- **以前の Desktop フォルダー。** 以前の aswap は、各アカウントの Desktop ウィンドウのデータを、スロット番号とメールアドレスに基づく名前のフォルダーに保存していました。上流はフォルダーに別の名前を付けるため、どのウィンドウもログアウトした状態で開き、環境も表示されなくなってしまいます。aswap はすでにあるフォルダーを引き続き使います。
 
 ## ビルドの仕組み
 
 `upstream.json` は上流のコミットを 1 つ固定します。`bun run setup` はそのコミットを改変せずに `cswap/` へクローンし、続いて `patches/` 内のすべてのパッチを [patches/.patches](../../patches/.patches) に記載された順に `git am` で適用します。これは [Electron が Chromium と Node のパッチに使っている構成](https://github.com/electron/electron/tree/main/patches) にならったものです。各差分は小さく読みやすいままで、新しい上流への移行はパッチ列のリベースで済みます。
 
-| パッチ                                                                                                                                    | 変更内容                          |
-| ----------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------- |
-| [有効な認証情報の所有者に従う](../../patches/fix_follow_the_live_credentials_owner_when_the_config_names_another_slot.patch)              | 修正：古いアカウント設定          |
-| [インストール元のディストリビューションに従う](../../patches/feat_report_check_and_upgrade_the_distribution_this_install_came_from.patch) | 修正：バージョンとアップグレード  |
-| [使用量をオンデマンドで更新](../../patches/feat_add_a_refresh_command_that_fetches_usage_now_one_account_at_a_time.patch)                 | 機能：`cswap refresh`             |
-| [アカウントごとに Claude Desktop を開く](../../patches/feat_open_claude_desktop_as_a_stored_account_one_window_per_account.patch)         | 機能：`cswap desktop`             |
-| [アカウントごとに Chrome を開く](../../patches/feat_open_chrome_as_a_stored_account_so_claude_in_chrome_follows_it.patch)                 | 機能：`cswap chrome`              |
-| [以前の履歴共有の選択を保持する](../../patches/fix_keep_the_share_history_choice_an_earlier_aswap_release_stored.patch)                   | 修正：以前の履歴設定              |
-| [Claude Desktop の環境を同期する](../../patches/feat_sync_claude_desktop_environments_from_one_account_to_another.patch)                  | 機能：`cswap desktop --sync-envs` |
+| パッチ                                                                                                                                                      | 変更内容                                           |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| [インストール元のディストリビューションに従う](../../patches/feat_report_check_and_upgrade_the_distribution_this_install_came_from.patch)                   | 修正：バージョンとアップグレード                   |
+| [使用量をオンデマンドで更新](../../patches/feat_add_a_refresh_command_that_fetches_usage_now_one_account_at_a_time.patch)                                   | 機能：`cswap refresh`                              |
+| [以前の履歴共有の選択を保持する](../../patches/fix_keep_the_share_history_choice_an_earlier_aswap_release_stored.patch)                                     | 修正：以前の履歴設定                               |
+| [アカウントごとに Chrome を開く](../../patches/feat_open_chrome_as_a_stored_account_so_claude_in_chrome_follows_it.patch)                                   | 機能：`cswap chrome`                               |
+| [複数の Desktop ウィンドウを開く、閉じる、再起動する](../../patches/feat_open_several_accounts_claude_desktop_windows_close_and_restart_them.patch)         | 機能：`cswap desktop --all`、`--quit`、`--restart` |
+| [Code タブのセッションを各ウィンドウと共有する](../../patches/feat_share_the_normal_apps_code_tab_sessions_with_each_accounts_desktop_window.patch)         | 機能：`desktop.shareSessions`                      |
+| [すべてのウィンドウに同じセッションを表示する](../../patches/fix_list_the_same_code_tab_sessions_in_every_accounts_desktop_window.patch)                    | 修正：Code タブのセッション                        |
+| [worktree とサイドセッションのメモをウィンドウ間で保持する](../../patches/fix_keep_a_sessions_worktree_and_side_session_notes_across_account_windows.patch) | 修正：Code タブのセッション                        |
+| [Claude Desktop の環境を同期する](../../patches/feat_sync_claude_desktop_environments_from_one_account_to_another.patch)                                    | 機能：`cswap desktop --sync-envs`                  |
+| [通常のアプリをそのアカウントのウィンドウとして開く](../../patches/fix_open_the_stock_app_as_the_window_of_the_account_signed_in_there.patch)               | 修正：アプリにログイン中のアカウント               |
+| [Windows で MSIX パッケージを開く](../../patches/feat_open_the_msix_package_of_claude_desktop_on_windows.patch)                                             | 機能：MSIX パッケージ                              |
+| [メニューバーから Desktop ウィンドウを開く](../../patches/feat_open_each_accounts_claude_desktop_window_from_a_compact_menu_bar.patch)                      | 機能：メニューバー                                 |
+| [以前の Desktop フォルダーを保持する](../../patches/fix_keep_the_claude_desktop_folders_an_earlier_aswap_release_made.patch)                                | 修正：以前の Desktop フォルダー                    |
 
 各パッチは 1 つのコミットで、コミットメッセージで上流の問題を説明しています。ソースからのビルドやパッチの作業については [CONTRIBUTING.md](../../CONTRIBUTING.md) を参照してください。
 

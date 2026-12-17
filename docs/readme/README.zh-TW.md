@@ -44,7 +44,7 @@ aswap unlink  # 移除該啟動器
 
 ### 每個帳號一個 Claude Desktop 視窗
 
-Claude Desktop 同一時間只能登入一個帳號。`cswap desktop 2` 會在獨立視窗中開啟帳號 2，並保留各自的登入狀態；`cswap desktop --all` 會開啟所有帳號。Claude Desktop 本身所登入的帳號以該應用程式作為它的視窗；在 Windows 上同時裝有依使用者安裝的版本和 MSIX 套件時，該應用程式指依使用者安裝的版本。每個視窗的 Code 分頁都顯示相同的本機工作階段，但不是即時的：cswap 會在開啟視窗時以及每次重新整理選單列時在視窗之間複製工作階段，已經開啟的視窗要在 `cswap desktop --restart 2` 之後才會顯示這些副本。實作思路參考了 [guise](https://github.com/siddhjagani/guise)。
+Claude Desktop 同一時間只能登入一個帳號。`cswap desktop 2` 會在獨立視窗中開啟帳號 2，並保留各自的登入狀態，這個指令來自上游。aswap 在此基礎上增加了：`cswap desktop --all` 開啟所有帳號，`--quit` 和 `--restart` 關閉和重新啟動視窗，選單列中也會列出這些視窗。Claude Desktop 本身所登入的帳號以該應用程式作為它的視窗；在 Windows 上同時裝有依使用者安裝的版本和 MSIX 套件時，該應用程式指依使用者安裝的版本。每個視窗的 Code 分頁都顯示相同的本機工作階段，但不是即時的：cswap 會在開啟視窗時以及每次重新整理選單列時在視窗之間複製工作階段，已經開啟的視窗要在 `cswap desktop --restart 2` 之後才會顯示這些副本。實作思路參考了 [guise](https://github.com/siddhjagani/guise)。
 
 <img src="../images/cswap-desktop.png" alt="cswap desktop --all opening one Claude Desktop window per account, then cswap desktop listing both as open" width="820">
 
@@ -62,23 +62,29 @@ Claude in Chrome 使用瀏覽器中登入的 claude.ai 帳號，而不是 `cswap
 
 ### 問題修正
 
-- **帳號設定過期。** 若 `~/.claude.json` 仍指向帳號 B，而鑰匙圈中已是帳號 A 的 token，上游會要求重新登入 A，並停止重新整理 B。aswap 會以實際持有目前 token 的帳號為準。
 - **版本與升級。** `--version`、更新檢查和 `upgrade` 都寫死了 `claude-swap` 套件名稱。aswap 會使用實際安裝的套件。
 - **舊的紀錄設定。** 早期的 aswap 把依帳號分開保存紀錄的選擇存為 `session.shareHistory`。上游只讀取 `run.shareHistory`，而且預設共用紀錄，這個選擇會失效，各帳號的紀錄會被合併。aswap 仍會採用這個舊鍵。
+- **舊的 Desktop 目錄。** 早期的 aswap 把每個帳號的 Desktop 視窗資料放在以槽位編號和電子郵件命名的目錄中。上游使用不同的目錄名稱，升級後每個視窗都會以未登入狀態開啟，原有的環境也看不到。aswap 會繼續使用既有的目錄。
 
 ## 建置方式
 
 `upstream.json` 固定了一個上游 commit。`bun run setup` 會把該 commit 原樣複製到 `cswap/`，再依 [patches/.patches](../../patches/.patches) 中的順序，以 `git am` 套用 `patches/` 下的所有修補。這套結構參考了 [Electron 管理 Chromium 與 Node 修補的方式](https://github.com/electron/electron/tree/main/patches)。每個 diff 都保持精簡易讀，升級上游只需對修補序列做一次 rebase。
 
-| 修補                                                                                                                       | 變更                              |
-| -------------------------------------------------------------------------------------------------------------------------- | --------------------------------- |
-| [以目前憑證的實際擁有者為準](../../patches/fix_follow_the_live_credentials_owner_when_the_config_names_another_slot.patch) | 修正：帳號設定過期                |
-| [以實際安裝的發行套件為準](../../patches/feat_report_check_and_upgrade_the_distribution_this_install_came_from.patch)      | 修正：版本與升級                  |
-| [隨時重新整理用量](../../patches/feat_add_a_refresh_command_that_fetches_usage_now_one_account_at_a_time.patch)            | 功能：`cswap refresh`             |
-| [依帳號開啟 Claude Desktop](../../patches/feat_open_claude_desktop_as_a_stored_account_one_window_per_account.patch)       | 功能：`cswap desktop`             |
-| [依帳號開啟 Chrome](../../patches/feat_open_chrome_as_a_stored_account_so_claude_in_chrome_follows_it.patch)               | 功能：`cswap chrome`              |
-| [保留舊版存下的紀錄共用選擇](../../patches/fix_keep_the_share_history_choice_an_earlier_aswap_release_stored.patch)        | 修正：舊的紀錄設定                |
-| [同步 Claude Desktop 環境](../../patches/feat_sync_claude_desktop_environments_from_one_account_to_another.patch)          | 功能：`cswap desktop --sync-envs` |
+| 修補                                                                                                                                      | 變更                                               |
+| ----------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| [以實際安裝的發行套件為準](../../patches/feat_report_check_and_upgrade_the_distribution_this_install_came_from.patch)                     | 修正：版本與升級                                   |
+| [隨時重新整理用量](../../patches/feat_add_a_refresh_command_that_fetches_usage_now_one_account_at_a_time.patch)                           | 功能：`cswap refresh`                              |
+| [保留舊版存下的紀錄共用選擇](../../patches/fix_keep_the_share_history_choice_an_earlier_aswap_release_stored.patch)                       | 修正：舊的紀錄設定                                 |
+| [依帳號開啟 Chrome](../../patches/feat_open_chrome_as_a_stored_account_so_claude_in_chrome_follows_it.patch)                              | 功能：`cswap chrome`                               |
+| [同時開啟、關閉和重新啟動多個 Desktop 視窗](../../patches/feat_open_several_accounts_claude_desktop_windows_close_and_restart_them.patch) | 功能：`cswap desktop --all`、`--quit`、`--restart` |
+| [在各視窗間共用 Code 分頁工作階段](../../patches/feat_share_the_normal_apps_code_tab_sessions_with_each_accounts_desktop_window.patch)    | 功能：`desktop.shareSessions`                      |
+| [讓每個視窗列出相同的工作階段](../../patches/fix_list_the_same_code_tab_sessions_in_every_accounts_desktop_window.patch)                  | 修正：Code 分頁工作階段                            |
+| [跨視窗保留 worktree 和子工作階段備註](../../patches/fix_keep_a_sessions_worktree_and_side_session_notes_across_account_windows.patch)    | 修正：Code 分頁工作階段                            |
+| [同步 Claude Desktop 環境](../../patches/feat_sync_claude_desktop_environments_from_one_account_to_another.patch)                         | 功能：`cswap desktop --sync-envs`                  |
+| [以一般應用程式作為其登入帳號的視窗](../../patches/fix_open_the_stock_app_as_the_window_of_the_account_signed_in_there.patch)             | 修正：應用程式所登入的帳號                         |
+| [在 Windows 上開啟 MSIX 套件](../../patches/feat_open_the_msix_package_of_claude_desktop_on_windows.patch)                                | 功能：MSIX 套件                                    |
+| [從選單列開啟 Desktop 視窗](../../patches/feat_open_each_accounts_claude_desktop_window_from_a_compact_menu_bar.patch)                    | 功能：選單列                                       |
+| [保留舊版的 Desktop 目錄](../../patches/fix_keep_the_claude_desktop_folders_an_earlier_aswap_release_made.patch)                          | 修正：舊的 Desktop 目錄                            |
 
 每個修補對應一個 commit，提交訊息中說明了對應的上游問題。若要從原始碼建置或修改修補，請參閱 [CONTRIBUTING.md](../../CONTRIBUTING.md)。
 

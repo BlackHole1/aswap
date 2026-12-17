@@ -4,16 +4,16 @@ Date: Mon, 30 Nov 2026 16:32:07 +0800
 Subject: fix: list the same Code tab sessions in every account's Desktop
  window
 
-desktop.shareSessions linked the stock profile's claude-code-sessions into
-each account's profile, but the Code tab lists only
+desktop.shareSessions links the normal app's claude-code-sessions into
+each account's data folder, but the Code tab lists only
 claude-code-sessions/<account uuid>/<org uuid>/, so a second account still
-saw only its own sessions. Linking those directories to one is no way out:
+sees only its own sessions. Linking those directories to one is no way out:
 Claude Desktop opens its session index directory with O_NOFOLLOW, so every
 save into a linked one fails with ENOTDIR. Each account keeps a real
 directory instead, and desktop_index copies session records between them:
 the newest copy of a record wins and a record deleted in one window is
-deleted from the rest. Opening a window and the menu bar's refresh run the
-sync.
+deleted from the rest. Starting a window runs the sync, in the same
+`prepare` step that links the shared state.
 
 The app takes no lock a sync could share, so while a window is open its
 index only gains the records it lacks, by an exclusive create; replacing
@@ -24,451 +24,32 @@ outranks a later save, and each copy that landed is recorded even when
 another did not, so deleting any of them still reads as a delete.
 
 The app files a session under "No folder" only when its originCwd lies, as
-a string, under its own profile's scratch-workspaces, so each copy's
-originCwd points at a link in that window's profile to the unmoved folder.
+a string, under its own data folder's scratch-workspaces, so each copy's
+originCwd points at a link in that window's folder to the unmoved folder.
 cwd stays as it was: the transcript is found by it.
 
-Links go through fsutil's link helpers, so Windows gets junctions, which
-need no privilege, instead of being left private. A profile's own
-archived-session list is unioned into the shared one when it is merged,
-unless the stock app is open and may be rewriting it.
+The index of the account the normal app is signed in as counts as open
+while the normal app runs, and every index does while it runs with its
+account unreadable.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
-diff --git a/src/claude_swap/cli.py b/src/claude_swap/cli.py
-index 5f9d8eaf588d956569bd7b79698754de5abbb559..569efc12bbc06d5c40e0c366602322e70f721646 100644
---- a/src/claude_swap/cli.py
-+++ b/src/claude_swap/cli.py
-@@ -460,8 +460,11 @@ def _desktop_command(argv: list[str]) -> None:
-             "stores for Claude Code is not used or copied. The first open "
-             "shows a sign-in: sign in to that account once, and it stays "
-             "signed in. Several accounts can be open at once. The Code tab's "
--            "local sessions are shared with the stock profile (setting "
--            "desktop.shareSessions; not on Windows). --sync-envs replaces an "
-+            "local sessions are shared with the stock profile and between "
-+            "accounts (setting desktop.shareSessions); on Windows the account "
-+            "the stock app is signed in as only gains new sessions that way, "
-+            "changes to and deletions of the ones it lists do not reach it. "
-+            "--sync-envs replaces an "
-             "account's Code tab environments (local and SSH, with their "
-             "settings, SSH connections and, on macOS, environment variables) "
-             "with a copy of another account's, named by --from or the "
-diff --git a/src/claude_swap/desktop.py b/src/claude_swap/desktop.py
-index 1259c1e548152c24128dd50a9b692e74fbc997fe..d08090eef7d0b6deade862804d41ed922d7d1b9e 100644
---- a/src/claude_swap/desktop.py
-+++ b/src/claude_swap/desktop.py
-@@ -21,7 +21,11 @@ fresh profile shows none of the sessions the stock install already has.
- Those directories are keyed by account UUID one level down, so every
- profile can share the stock install's copies: ``desktop.shareSessions``
- (default on) links them into the profile, merging anything the profile
--accumulated on its own first.
-+accumulated on its own first. The Code tab lists only
-+``claude-code-sessions/<account uuid>/<org uuid>/`` and saves into it only
-+when it is a real directory, so each account keeps its own and
-+``desktop_index`` copies session records between them, filing each copy's
-+"No folder" sessions under that window's own ``scratch-workspaces``.
+diff --git a/docs/desktop.md b/docs/desktop.md
+index fc9981824bb6736261b02accb7476a6b90edf665..09381dc53ee8777f9e46510ea73218439071513b 100644
+--- a/docs/desktop.md
++++ b/docs/desktop.md
+@@ -63,9 +63,9 @@ Every window uses your normal `~/.claude` and `~/.claude.json`, like the command
  
- The Code tab's environments are per account too, but live inside the
- profile's ``localStorage`` under the account's UUID, where no link reaches
-@@ -44,7 +48,15 @@ from dataclasses import dataclass
- from pathlib import Path
- from typing import TYPE_CHECKING
+ Conversations started in the VS Code extension can be opened from a window's Code tab with `/resume`, in a Local environment. This was seen with one account.
  
--from claude_swap.exceptions import AccountNotFoundError, ConfigError, SessionError
-+from claude_swap.exceptions import AccountNotFoundError, ConfigError, LockError, SessionError
-+from claude_swap.fsutil import (
-+    atomic_write_text,
-+    can_junction,
-+    is_link,
-+    link_points_at,
-+    make_dir_link,
-+    remove_link,
-+)
- from claude_swap.models import Platform
- from claude_swap.printer import accent, bold_accent, dimmed, error, muted, warning
- from claude_swap.session import QUARANTINE_DIRNAME, slugify_email
-@@ -137,28 +149,45 @@ def default_user_data_dir(platform: Platform | None = None) -> Path:
- # serves every profile and each window still only sees its own account:
- # the Code tab's local session index, local agent-mode state (scheduled
- # tasks, rpm) and the Spaces link keys.
-+SESSION_INDEX = "claude-code-sessions"
-+# What the last session index sync saw, under the profiles directory.
-+SESSION_SYNC_STATE = ".session-index.json"
- SHARED_STATE_ITEMS: tuple[str, ...] = (
--    "claude-code-sessions",
-+    SESSION_INDEX,
-     "local-agent-mode-sessions",
-     "spaces-present",
- )
+-The Code tab's own list of conversations is kept per account. The app keeps it in its data folder, filed by account, with its local agent-mode state and its Spaces keys. cswap links those three folders (`claude-code-sessions`, `local-agent-mode-sessions`, `spaces-present`) from your normal app's data folder into each account's folder right before it starts a window, so an account's window and the normal app signed in to that account list the same conversations. What an account's folder had collected on its own is merged into the normal app's copy first: identical files are dropped, and a file that differs is kept under `history-conflicts/` in the backup directory. `cswap config set desktop.shareSessions false` turns this off, and the next start of a window removes its links.
++The Code tab's own list of conversations is kept per account. The app keeps it in its data folder, filed by account, with its local agent-mode state and its Spaces keys. cswap links those three folders (`claude-code-sessions`, `local-agent-mode-sessions`, `spaces-present`) from your normal app's data folder into each account's folder right before it starts a window, so an account's window and the normal app signed in to that account keep them in one place. What an account's folder had collected on its own is merged into the normal app's copy first: identical files are dropped, and a file that differs is kept under `history-conflicts/` in the backup directory. `cswap config set desktop.shareSessions false` turns this off, and the next start of a window removes its links.
  
+-A conversation you start in account 1's window is not listed in account 2's window, and continuing one desktop conversation in another account's window is not supported.
++The app lists only the conversations filed under the account it is signed in to, so cswap also copies the Code tab's conversation records between the accounts: every window, and the normal app, lists the same conversations. The newest copy of a record wins, and a conversation deleted in one window is deleted from the others. A window reads its list when it starts, so what another window saved shows after the next start (`cswap desktop --restart 2`). While a window is open its list only gains the records it lacks; a change to a record it already has, or a deletion, reaches it the next time cswap starts a window and finds that one closed.
  
--def stock_account_uuid(stock_dir: Path) -> str | None:
-+def stock_account_uuid(stock_dir: Path, *, strict: bool = False) -> str | None:
-     """The account the stock profile last signed in as, from its
-     ``config.json`` (``lastKnownAccountUuid``, the same UUID cswap stores
--    for an account); None when unknown."""
-+    for an account); None when unknown. With ``strict`` only a missing file
-+    or a file that names no account reads as None: one that cannot be read
-+    or parsed raises ``SessionError``, for a caller to whom not knowing is
-+    not the same as no account."""
-     try:
--        data = json.loads((stock_dir / "config.json").read_text(encoding="utf-8"))
--    except (OSError, ValueError):
-+        data = json.loads((stock_dir / "config.json").read_bytes().decode("utf-8"))
-+    except FileNotFoundError:
-+        return None
-+    except (OSError, ValueError) as exc:
-+        if strict:
-+            raise SessionError(
-+                f"Could not tell which account {stock_dir} is signed in as ({exc})."
-+            ) from exc
-         return None
-     value = data.get("lastKnownAccountUuid") if isinstance(data, dict) else None
-     return value if isinstance(value, str) and value else None
+ The terminal does list them: `claude --resume` in the project's folder shows a conversation that was started in a desktop window (seen with Claude Code 2.1.337). To pick one up under another account you can try `cswap run 2 -- --resume`. Opening one that way was not tried.
  
- 
--def stock_instance_running(app: Path, platform: Platform | None = None) -> bool:
-+def stock_instance_running(
-+    app: Path, platform: Platform | None = None, *, strict: bool = False
-+) -> bool:
-     """Is Claude Desktop open on the stock profile: the app's main process
--    started with no ``--user-data-dir``? Best effort, POSIX only.
-+    started with no ``--user-data-dir``? Best effort, POSIX only: False on
-+    Windows and when the process listing fails. A caller for whom not
-+    knowing must not read as closed passes ``strict`` and gets a
-+    ``SessionError`` in both cases instead.
- 
-     Only the main process counts. An instance on another profile also runs
-     programs from inside the app that never carry the flag (the crash
-@@ -166,13 +195,19 @@ def stock_instance_running(app: Path, platform: Platform | None = None) -> bool:
-     whoever else starts one (Chrome, for the app's native messaging host).
-     """
-     platform = platform or Platform.detect()
--    if platform == Platform.WINDOWS:
--        return False
-     try:
-+        if platform == Platform.WINDOWS:
-+            raise OSError("no check for the stock app on Windows")
-         proc = subprocess.run(
-             ["ps", "-axo", "command="], capture_output=True, text=True, timeout=10,
-         )
--    except (OSError, subprocess.TimeoutExpired):
-+        if strict and proc.returncode != 0:
-+            raise OSError((proc.stderr or "").strip() or f"exit status {proc.returncode}")
-+    except (OSError, subprocess.TimeoutExpired) as exc:
-+        if strict:
-+            raise SessionError(
-+                f"Could not tell whether Claude Desktop is open on its own profile ({exc})."
-+            ) from exc
-         return False
-     return any(
-         _is_main_process(line, app) and USER_DATA_FLAG not in line
-@@ -599,7 +634,7 @@ class DesktopManager:
-                 continue
-             first_time = not data_dir.is_dir()
-             self._mkdir_private(data_dir)
--            self.sync_shared_state(data_dir)
-+            self.sync_shared_state(data_dir, number)
-             try:
-                 launch(app, data_dir, self.platform)
-             except SessionError as exc:
-@@ -716,80 +751,205 @@ class DesktopManager:
- 
-     # -- shared state ------------------------------------------------------
- 
--    def sync_shared_state(self, data_dir: Path) -> None:
-+    def sync_shared_state(self, data_dir: Path, number: str | None = None) -> None:
-         """Link (or unlink) the stock profile's per-account state into
--        ``data_dir`` according to ``desktop.shareSessions``.
-+        ``data_dir`` according to ``desktop.shareSessions``, then sync every
-+        account's session index (``sync_session_index``).
- 
-         Only called while no window uses ``data_dir``: merging moves files
-         out from under a running app. With sharing on, a real directory the
-         profile accumulated is merged into the stock copy first (identical
-         files dropped, differing ones set aside under ``history-conflicts/``,
--        nothing lost), then replaced by a symlink; a symlink elsewhere is
--        repointed. With sharing off, a symlink is removed and the app grows
--        a private directory again. Not on Windows, where a symlink needs a
--        privilege the user may not have; the profile stays private there.
-+        nothing lost), then replaced by a link; a link elsewhere is
-+        repointed. With sharing off, a link is removed and the app grows a
-+        private directory again. A link is a symlink, or on Windows a
-+        junction, which needs no privilege; a volume that takes no junction
-+        keeps the profile private.
-         """
-         from claude_swap.settings import load_desktop_settings
- 
-         share = load_desktop_settings(self.switcher.backup_dir).share_sessions
--        if self.platform == Platform.WINDOWS:
--            return
-         stock = default_user_data_dir(self.platform)
-+        if share:
-+            self._mkdir_private(stock)
-+            if not can_junction(data_dir, stock):
-+                print(dimmed(
-+                    f"  not sharing sessions: {data_dir} takes no directory link"
-+                ))
-+                return
-         for name in SHARED_STATE_ITEMS:
-             dest = data_dir / name
-             src = stock / name
-             if not share:
--                if dest.is_symlink():
--                    dest.unlink()
-+                if is_link(dest):
-+                    remove_link(dest)
-                 continue
--            if dest.is_symlink():
--                if self._points_at(dest, src):
-+            if is_link(dest):
-+                if link_points_at(dest, src):
-                     continue
--                dest.unlink()
-+                remove_link(dest)
-             elif dest.is_dir():
--                # The time, for reading, plus a random suffix, so two merges
--                # in the same second never share a directory.
--                run = f"{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
--                conflicts = (
--                    self.switcher.backup_dir / QUARANTINE_DIRNAME
--                    / f"desktop-{data_dir.name}" / run
--                )
--                try:
--                    set_aside = self._merge_into(src, dest, conflicts)
--                except OSError as exc:
--                    print(dimmed(
--                        f"  not sharing {name}: merging the profile's copy "
--                        f"failed ({exc})"
--                    ))
-+                # The stock app rewrites its archived lists while it is open.
-+                union = not self._window_open(stock, stock)
-+                if not self._merge_aside(src, dest, f"desktop-{data_dir.name}", name, union):
-                     continue
-                 print(dimmed(f"  merged the profile's {name} into {src}"))
--                if set_aside:
--                    print(dimmed(
--                        f"  {set_aside} file(s) in {name} differed from the "
--                        f"shared copy; kept under {conflicts}"
--                    ))
-             elif dest.exists():
-                 dest.unlink()
-             try:
-                 self._mkdir_private(src)
--                dest.symlink_to(src, target_is_directory=True)
-+                make_dir_link(src, dest)
-             except OSError as exc:
-                 print(dimmed(f"  not sharing {name}: {exc}"))
-+        if share:
-+            self.sync_session_index()
-+        elif number is not None:
-+            own = self._index_dir(stock / SESSION_INDEX, number)
-+            if own is not None and is_link(own):
-+                remove_link(own)
-+
-+    def _index_dir(self, root: Path, number: str) -> Path | None:
-+        """``<root>/<account uuid>/<org uuid>`` for a stored account: the
-+        org cswap stored for it, else the only org the app made a directory
-+        for. None when either is unknown."""
-+        data = self.switcher._get_sequence_data() or {}
-+        record = data.get("accounts", {}).get(number, {})
-+        account = str(record.get("uuid", "") or "")
-+        if not account:
-+            return None
-+        org = str(record.get("organizationUuid", "") or "")
-+        if not org:
-+            try:
-+                orgs = [d.name for d in (root / account).iterdir() if d.is_dir()]
-+            except OSError:
-+                return None
-+            if len(orgs) != 1:
-+                return None
-+            org = orgs[0]
-+        return root / account / org
-+
-+    def sync_session_index(self) -> int:
-+        """Copy Code tab session records between every account's index so
-+        each window lists the same sessions (``desktop_index.sync``).
-+
-+        Covers the account the stock app is signed in as and every account
-+        whose profile exists; returns how many files changed. Does nothing
-+        with ``desktop.shareSessions`` off.
-+        """
-+        from claude_swap import desktop_index
-+        from claude_swap.settings import load_desktop_settings
- 
--    @staticmethod
--    def _points_at(link: Path, target: Path) -> bool:
-+        if not load_desktop_settings(self.switcher.backup_dir).share_sessions:
-+            return 0
-+        stock = default_user_data_dir(self.platform)
-+        root = stock / SESSION_INDEX
-+        try:
-+            signed_in = stock_account_uuid(stock, strict=True)
-+            stock_known = True
-+        except SessionError:
-+            signed_in, stock_known = None, False
-+        accounts = (self.switcher._get_sequence_data() or {}).get("accounts", {})
-+        dirs = []
-+        for number, record in sorted(accounts.items()):
-+            path = self._index_dir(root, number)
-+            if path is None:
-+                continue
-+            own = self.data_dir(number, record.get("email", ""))
-+            if record.get("uuid") == signed_in:
-+                profile = stock
-+            elif own.is_dir():
-+                profile = own
-+            else:
-+                continue
-+            dirs.append((path, profile, own))
-+        if len(dirs) < 2:
-+            return 0
-+        profiles = self.switcher.backup_dir / DESKTOP_DIRNAME
-+        windows = [stock] + sorted(
-+            d for d in (profiles.iterdir() if profiles.is_dir() else []) if d.is_dir()
-+        )
-+        state = profiles / SESSION_SYNC_STATE
-+        try:
-+            # The lock is taken before the windows are looked at: what
-+            # another sync or ``open`` did while this one waited is then
-+            # already in what it reads.
-+            with desktop_index.lock(state):
-+                live = {w: self._window_open(w, stock) for w in windows}
-+                # The stock app and the account's own window both save into
-+                # the index of the account they are signed in as; with its
-+                # account unknown the stock app may be saving into any of
-+                # them.
-+                anywhere = live[stock] and not stock_known
-+                return desktop_index.sync(
-+                    [
-+                        desktop_index.IndexDir(
-+                            path, profile,
-+                            live[profile] or live.get(own, False) or anywhere,
-+                        )
-+                        for path, profile, own in dirs
-+                    ],
-+                    [w / desktop_index.SCRATCH for w in windows],
-+                    state,
-+                )
-+        except (OSError, LockError) as exc:
-+            print(dimmed(f"  not syncing Code tab sessions: {exc}"))
-+            return 0
-+
-+    def _window_open(self, window: Path, stock: Path) -> bool:
-+        """Is a window open on the profile ``window``? The session sync
-+        only adds files to an open window's profile. A process listing that
-+        failed, an app that cannot be found and the stock profile on Windows
-+        (``stock_instance_running`` cannot see it there) all read as open,
-+        which costs a late copy and never a lost save. On Windows the
-+        account the stock app is signed in as therefore only ever gains new
-+        sessions: a change to one it lists, or its deletion, does not reach
-+        that account."""
-+        try:
-+            if window != stock:
-+                return bool(running_pids(window, self.platform, strict=True))
-+            # The stock app may run from its usual place while
-+            # ``desktop.appPath`` names another copy.
-+            apps = dict.fromkeys([self.app(), *default_app_candidates(self.platform)])
-+            return any(
-+                stock_instance_running(app, self.platform, strict=True) for app in apps
-+            )
-+        except (ConfigError, SessionError):
-+            return True
-+
-+    def _merge_aside(
-+        self, src: Path, dest: Path, label: str, name: str, union: bool = True
-+    ) -> bool:
-+        """``_merge_into`` with differing files kept under a fresh run
-+        directory in quarantine; False (and said so) when it failed."""
-+        # The time, for reading, plus a random suffix, so two merges in the
-+        # same second never share a directory.
-+        run = f"{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
-+        conflicts = self.switcher.backup_dir / QUARANTINE_DIRNAME / label / run
-         try:
--            return Path(os.readlink(link)) == target
--        except OSError:
-+            set_aside = self._merge_into(src, dest, conflicts, union)
-+        except OSError as exc:
-+            print(dimmed(f"  not sharing {name}: merging {dest} failed ({exc})"))
-             return False
-+        if set_aside:
-+            print(dimmed(
-+                f"  {set_aside} file(s) in {name} differed from the shared "
-+                f"copy; kept under {conflicts}"
-+            ))
-+        return True
- 
-     @classmethod
--    def _merge_into(cls, src: Path, dest: Path, conflicts: Path) -> int:
-+    def _merge_into(cls, src: Path, dest: Path, conflicts: Path, union: bool = True) -> int:
-         """Move the profile's own directory at ``dest`` into ``src``.
- 
-         File by file. A file that already exists under ``src`` is dropped
--        only when both copies are byte-identical; a differing copy is moved
--        to ``conflicts/<dest.name>/<relative path>``, so the stock copy is
-+        only when both copies are byte-identical; archived-session lists
-+        are unioned, unless ``union`` is off because a window may be
-+        rewriting the one under ``src``. A list set aside instead is not
-+        merged later and need not be: it is the app's hint of which records
-+        to skip reading at start (Desktop 18.35363.2), and a record it does
-+        not name is read and carries ``isArchived`` itself. Any other
-+        differing copy is moved to
-+        ``conflicts/<dest.name>/<relative path>``, so the stock copy is
-         never overwritten and the profile's copy is never lost. ``dest`` is
-         removed once empty; an OSError propagates and leaves the remaining
-         files in place for the next try. Returns how many files were set
-@@ -805,13 +965,16 @@ class DesktopManager:
-         for path in sorted(dest.rglob("*"), reverse=True):
-             rel = path.relative_to(dest)
-             target = src / rel
--            if path.is_dir() and not path.is_symlink():
-+            if path.is_dir() and not is_link(path):
-                 path.rmdir()  # children already moved (reverse walk)
-                 continue
-             if target.exists():
-                 if filecmp.cmp(str(path), str(target), shallow=False):
-                     path.unlink()
-                     continue
-+                if union and cls._union_archived(path, target):
-+                    path.unlink()
-+                    continue
-                 target = conflicts / dest.name / rel
-                 set_aside += 1
-             cls._mkdir_private(target.parent)
-@@ -819,6 +982,32 @@ class DesktopManager:
-         dest.rmdir()
-         return set_aside
- 
-+    @staticmethod
-+    def _union_archived(path: Path, target: Path) -> bool:
-+        """Write the union of two ``archived-sessions.idx`` files
-+        (``{"v": 1, "archived": [session ids]}``) into ``target``, so a
-+        session archived in either account stays archived. False for any
-+        other file, or one in another shape."""
-+        if path.name != "archived-sessions.idx":
-+            return False
-+        try:
-+            mine = json.loads(path.read_text(encoding="utf-8"))
-+            theirs = json.loads(target.read_text(encoding="utf-8"))
-+        except (OSError, ValueError):
-+            return False
-+        if not all(
-+            isinstance(d, dict)
-+            and d.get("v") == 1
-+            and isinstance(d.get("archived"), list)
-+            and all(isinstance(i, str) for i in d["archived"])
-+            for d in (mine, theirs)
-+        ):
-+            return False
-+        merged = dict(theirs)
-+        merged["archived"] = sorted(set(theirs["archived"]) | set(mine["archived"]))
-+        atomic_write_text(target, json.dumps(merged, separators=(",", ":")))
-+        return True
-+
-     # -- lifecycle hooks used by the switcher ------------------------------
- 
-     def ensure_closed(self, account_num: str, email: str, action: str) -> None:
 diff --git a/src/claude_swap/desktop_index.py b/src/claude_swap/desktop_index.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..1dcfec38a1497aa42bcd17e72307ae6c1d65d836
@@ -862,180 +443,252 @@ index 0000000000000000000000000000000000000000..1dcfec38a1497aa42bcd17e72307ae6c
 +        state_file, json.dumps({"dirs": synced, "partial": sorted(partial)})
 +    )
 +    return changes
-diff --git a/src/claude_swap/menubar.py b/src/claude_swap/menubar.py
-index 0b71b8f251a55a38cff0e841cfb126aa1f28b0e8..fec108177cbb87617628f21725c6f482a01ae99e 100644
---- a/src/claude_swap/menubar.py
-+++ b/src/claude_swap/menubar.py
-@@ -996,6 +996,9 @@ def run(switcher) -> int:
-                 self._log_usage(snap)
-                 try:
-                     self.desktop_profiles = self._desktop.profiles()
-+                    # Windows open at login, not through cswap, still get the
-+                    # sessions other windows saved.
-+                    self._desktop.sync_session_index()
-                 except Exception:
-                     self.switcher._logger.debug("menubar desktop scan failed", exc_info=True)
-                 self.snapshot = snap
-diff --git a/src/claude_swap/settings.py b/src/claude_swap/settings.py
-index e59b5dd88518ec81c1ebb410ef6442e217e61886..c6841c4e1a2fed3e068ebb96e38417b8bbfe64ec 100644
---- a/src/claude_swap/settings.py
-+++ b/src/claude_swap/settings.py
-@@ -140,8 +140,8 @@ class DesktopSettings:
-     account; unset, the stock install location for the platform is used.
-     ``share_sessions`` links the app state it keeps per account (the Code
-     tab's local sessions, agent-mode state, Spaces keys) from the stock
--    profile into every account's profile, so a window opened through cswap
--    lists the same local sessions as the stock app. Not on Windows.
-+    profile into every account's profile and points every account's session
-+    list at one shared list, so each window lists the same local sessions.
-     ``env_source`` names the account (number, alias or email) whose Code
-     tab environments ``cswap desktop --sync-envs`` copies when no ``--from``
-     is given.
-diff --git a/tests/test_desktop.py b/tests/test_desktop.py
-index f7242978f25a5b8fa565eb408c980000c386577e..4efe8e4e8d1dfc94f689e8d5134fc43e33e6ff9c 100644
---- a/tests/test_desktop.py
-+++ b/tests/test_desktop.py
-@@ -10,6 +10,7 @@ line. Nothing copies a login: the user signs in once per profile.
+diff --git a/src/claude_swap/desktop_manager.py b/src/claude_swap/desktop_manager.py
+index 1628f368decfa7b49369d6b7629954aa66b547a3..338b99992b4acb883e988e8e31279a5571e4760e 100644
+--- a/src/claude_swap/desktop_manager.py
++++ b/src/claude_swap/desktop_manager.py
+@@ -16,6 +16,12 @@ before a window is started on it (``desktop.shareSessions``, on by default).
+ It runs through ``desktop.open_window``'s ``prepare``, so under the lock
+ that orders starts and only when no copy runs on the folder.
+ 
++The Code tab lists ``claude-code-sessions/<account uuid>/<org uuid>/`` of
++the signed-in account only, so sharing the folder alone still shows each
++account its own sessions. ``sync_session_index`` copies the session records
++between the accounts' directories (``desktop_index.py``), so every window
++lists the same sessions.
++
+ **Closing.** The copy to close is found by the ``--user-data-dir=<folder>``
+ argument its processes carry (``chromium.py``): the main process is asked to
+ quit, and every process of the copy is ended once
+@@ -40,7 +46,12 @@ from typing import TYPE_CHECKING
+ 
+ from claude_swap import desktop
+ from claude_swap.chromium import USER_DATA_FLAG, quit_instance, wait_closed
+-from claude_swap.exceptions import AccountNotFoundError, ConfigError
++from claude_swap.exceptions import (
++    AccountNotFoundError,
++    ConfigError,
++    LockError,
++    SessionError,
++)
+ from claude_swap.fsutil import (
+     atomic_write_text,
+     can_junction,
+@@ -59,6 +70,8 @@ if TYPE_CHECKING:
+ # session index, local agent-mode state (scheduled tasks, rpm) and the
+ # Spaces link keys.
+ SESSION_INDEX = "claude-code-sessions"
++# What the last session index sync saw, under the desktop root.
++SESSION_SYNC_STATE = ".session-index.json"
+ SHARED_STATE_ITEMS: tuple[str, ...] = (
+     SESSION_INDEX,
+     "local-agent-mode-sessions",
+@@ -80,6 +93,27 @@ def stock_dir() -> Path:
+     return home / "Library" / "Application Support" / "Claude"
+ 
+ 
++def stock_account_uuid(stock: Path, *, strict: bool = False) -> str | None:
++    """The account the normal app last signed in as, from its
++    ``config.json`` (``lastKnownAccountUuid``, the uuid cswap stores for an
++    account); None when unknown. With ``strict`` only a missing file or one
++    that names no account reads as None: a file that cannot be read or
++    parsed raises ``SessionError``, for a caller to whom not knowing is not
++    the same as no account."""
++    try:
++        data = json.loads((stock / "config.json").read_bytes().decode("utf-8"))
++    except FileNotFoundError:
++        return None
++    except (OSError, ValueError) as exc:
++        if strict:
++            raise SessionError(
++                f"Could not tell which account {stock} is signed in as ({exc})."
++            ) from exc
++        return None
++    value = data.get("lastKnownAccountUuid") if isinstance(data, dict) else None
++    return value if isinstance(value, str) and value else None
++
++
+ def _stock_main_pids(rows: list[tuple[int, str]]) -> list[int]:
+     """Pids in ``rows`` that are the main process of the normal app on
+     macOS: the app's own executable with no ``--type=``, which every helper
+@@ -156,7 +190,7 @@ class DesktopManager:
+         first when a copy is started."""
+         return desktop.open_window(
+             self.data_dir(number),
+-            prepare=lambda folder: self.sync_shared_state(folder),
++            prepare=lambda folder: self.sync_shared_state(folder, number),
+             prepared=SHARED_STATE_ITEMS,
+         )
+ 
+@@ -239,9 +273,10 @@ class DesktopManager:
+ 
+     # -- shared state ------------------------------------------------------
+ 
+-    def sync_shared_state(self, data_dir: Path) -> None:
++    def sync_shared_state(self, data_dir: Path, number: str | None = None) -> None:
+         """Link (or unlink) the normal app's per-account state into
+-        ``data_dir`` according to ``desktop.shareSessions``.
++        ``data_dir`` according to ``desktop.shareSessions``, then sync every
++        account's session index (``sync_session_index``).
+ 
+         Only called while no window uses ``data_dir``: merging moves files
+         out from under a running app. With sharing on, a real directory the
+@@ -302,6 +337,112 @@ class DesktopManager:
+                 make_dir_link(src, dest)
+             except OSError as exc:
+                 print(dimmed(f"  not sharing {name}: {exc}"))
++        if share:
++            self.sync_session_index()
++        elif number is not None:
++            # An earlier release linked every account's index to one.
++            own = self._index_dir(stock / SESSION_INDEX, number)
++            if own is not None and is_link(own):
++                remove_link(own)
++
++    def _index_dir(self, root: Path, number: str) -> Path | None:
++        """``<root>/<account uuid>/<org uuid>`` for a stored account: the
++        org cswap stored for it, else the only org the app made a directory
++        for. None when either is unknown."""
++        data = self.switcher._get_sequence_data() or {}
++        record = data.get("accounts", {}).get(number, {})
++        account = str(record.get("uuid", "") or "")
++        if not account:
++            return None
++        org = str(record.get("organizationUuid", "") or "")
++        if not org:
++            try:
++                orgs = [d.name for d in (root / account).iterdir() if d.is_dir()]
++            except OSError:
++                return None
++            if len(orgs) != 1:
++                return None
++            org = orgs[0]
++        return root / account / org
++
++    def sync_session_index(self) -> int:
++        """Copy Code tab session records between every account's index so
++        each window lists the same sessions (``desktop_index.sync``).
++
++        Covers the account the normal app is signed in as and every account
++        whose data folder exists; returns how many files changed. Does
++        nothing with ``desktop.shareSessions`` off.
++        """
++        from claude_swap import desktop_index
++        from claude_swap.settings import load_desktop_settings
++
++        if not load_desktop_settings(self.switcher.backup_dir).share_sessions:
++            return 0
++        stock = stock_dir()
++        root = stock / SESSION_INDEX
++        try:
++            signed_in = stock_account_uuid(stock, strict=True)
++            stock_known = True
++        except SessionError:
++            signed_in, stock_known = None, False
++        accounts = (self.switcher._get_sequence_data() or {}).get("accounts", {})
++
++        def window(folder: Path) -> bool:
++            """A data folder a window can run on. One reached through a
++            link is left alone: it is another place's folder."""
++            return folder.is_dir() and not is_link(folder)
++
++        dirs = []
++        for number, record in sorted(accounts.items()):
++            path = self._index_dir(root, number)
++            if path is None:
++                continue
++            own = self.data_dir(number)
++            if record.get("uuid") == signed_in:
++                profile = stock
++            elif window(own):
++                profile = own
++            else:
++                continue
++            dirs.append((path, profile, own))
++        folders = desktop.desktop_root(self.switcher.backup_dir)
++        windows = [stock] + sorted(
++            d for d in (folders.iterdir() if folders.is_dir() else []) if window(d)
++        )
++        if len(windows) < 2:
++            return 0
++        state = folders / SESSION_SYNC_STATE
++        changes = 0
++        try:
++            # One lock for the whole pass, taken before the windows are
++            # looked at: what another sync or a start did while this one
++            # waited is then already in what it reads.
++            with desktop_index.lock(state):
++                live = {w: self._window_open(w) for w in windows}
++                if len(dirs) >= 2:
++                    scratch = [w / desktop_index.SCRATCH for w in windows]
++                    # The normal app and the account's own window both save
++                    # into the index of the account they are signed in as;
++                    # with its account unknown the normal app may be saving
++                    # into any of them.
++                    anywhere = live[stock] and not stock_known
++
++                    def saving(profile: Path, own: Path) -> bool:
++                        # A folder left out of the look, a linked one, is
++                        # not known closed.
++                        own_open = live[own] if own in live else own.is_dir()
++                        return live[profile] or own_open or anywhere
++
++                    changes += desktop_index.sync(
++                        [
++                            desktop_index.IndexDir(path, profile, saving(profile, own))
++                            for path, profile, own in dirs
++                        ],
++                        scratch, state,
++                    )
++        except (OSError, LockError) as exc:
++            print(dimmed(f"  not syncing Code tab sessions: {exc}"))
++        return changes
+ 
+     def _window_open(self, window: Path) -> bool:
+         """Is a copy of the app running on the data folder ``window``? Not
+diff --git a/tests/test_desktop_manager.py b/tests/test_desktop_manager.py
+index 3f7290ca314bef7ef153c2bc928492fcba88e76f..e27066b0442dba01996f2df24a8681538e30c121 100644
+--- a/tests/test_desktop_manager.py
++++ b/tests/test_desktop_manager.py
+@@ -8,15 +8,17 @@ and signals of ``chromium.py`` are stand-ins.
  from __future__ import annotations
  
  import json
 +import os
  import re
- import subprocess
- import sys
-@@ -18,9 +19,10 @@ from unittest.mock import MagicMock, patch
+ from pathlib import Path, PureWindowsPath
+ from unittest.mock import MagicMock, patch
  
  import pytest
  
--from claude_swap import cli, desktop
-+from claude_swap import cli, desktop, desktop_index
- from claude_swap.desktop import DesktopManager, desktop_dir_for, find_app
- from claude_swap.exceptions import ConfigError, SessionError
-+from claude_swap.fsutil import is_link
+-from claude_swap import chromium, cli, desktop
++from claude_swap import chromium, cli, desktop, desktop_index
+ from claude_swap import desktop_manager as dm
+ from claude_swap.desktop_manager import DesktopManager
++from claude_swap.exceptions import SessionError
+ from claude_swap.fsutil import is_link
  from claude_swap.models import Platform
  from claude_swap.settings import (
-     load_desktop_settings,
-@@ -30,6 +32,8 @@ from claude_swap.settings import (
- )
- from claude_swap.switcher import ClaudeAccountSwitcher
+@@ -400,10 +402,10 @@ class TestSharedState:
+         monkeypatch.setattr(desktop, "_wait_for", lambda check, timeout: [9])
+         monkeypatch.setattr(desktop, "_start", lambda folder: calls.append("start"))
+         with patch.object(
+-            manager, "sync_shared_state", side_effect=lambda f: calls.append(f)
++            manager, "sync_shared_state", side_effect=lambda *a: calls.append(a)
+         ):
+             manager.open_window("1")
+-        assert calls == [manager.data_dir("1"), "start"]
++        assert calls == [(manager.data_dir("1"), "1"), "start"]
  
-+_stock_instance_running = desktop.stock_instance_running
-+
- 
- def _plain(text: str) -> str:
-     return re.sub(r"\x1b\[[0-9;]*m", "", text)
-@@ -459,7 +463,9 @@ class TestSharedState:
-     @pytest.fixture
-     def stock(self, tmp_path):
-         stock = tmp_path / "Application Support" / "Claude"
--        with patch.object(desktop, "default_user_data_dir", return_value=stock):
-+        with patch.object(desktop, "default_user_data_dir", return_value=stock), \
-+             patch.object(desktop, "running_pids", return_value=[]), \
-+             patch.object(desktop, "stock_instance_running", return_value=False):
-             yield stock
- 
-     def test_fresh_profile_links_every_shared_item(self, manager, stock):
-@@ -468,7 +474,7 @@ class TestSharedState:
-         manager.sync_shared_state(data_dir)
-         for name in desktop.SHARED_STATE_ITEMS:
-             link = data_dir / name
--            assert link.is_symlink() and link.resolve() == (stock / name).resolve()
-+            assert is_link(link) and link.resolve() == (stock / name).resolve()
-             assert (stock / name).is_dir()
- 
-     def test_profiles_own_copy_is_merged_then_linked(self, manager, stock, capsys):
-@@ -483,7 +489,7 @@ class TestSharedState:
-         (shared / "local_same.json").write_text("same")
-         (shared / "local_diff.json").write_text("stock version")
-         manager.sync_shared_state(data_dir)
--        assert (data_dir / "claude-code-sessions").is_symlink()
-+        assert is_link(data_dir / "claude-code-sessions")
-         assert (shared / "local_new.json").read_text() == "new"
-         assert (shared / "local_diff.json").read_text() == "stock version"
-         conflicts = manager.switcher.backup_dir / "history-conflicts"
-@@ -494,6 +500,46 @@ class TestSharedState:
-         assert "merged the profile's claude-code-sessions" in out
-         assert "1 file(s) in claude-code-sessions differed" in out
- 
-+    def _archived(self, manager, stock, mine, theirs):
-+        data_dir = manager.data_dir("1", "account1@example.com")
-+        own = data_dir / "claude-code-sessions" / "acct-uuid" / "org-uuid"
-+        own.mkdir(parents=True)
-+        (own / "archived-sessions.idx").write_text(mine)
-+        shared = stock / "claude-code-sessions" / "acct-uuid" / "org-uuid"
-+        shared.mkdir(parents=True)
-+        (shared / "archived-sessions.idx").write_text(theirs)
-+        manager.sync_shared_state(data_dir)
-+        conflicts = manager.switcher.backup_dir / "history-conflicts"
-+        return shared / "archived-sessions.idx", list(conflicts.rglob("archived-sessions.idx"))
-+
-+    def test_archived_lists_are_unioned_into_the_shared_copy(self, manager, stock):
-+        target, aside = self._archived(
-+            manager, stock, '{"v":1,"archived":["local_b"]}', '{"v":1,"archived":["local_a"]}'
-+        )
-+        assert json.loads(target.read_text()) == {"v": 1, "archived": ["local_a", "local_b"]}
-+        assert not aside
-+
-+    @pytest.mark.parametrize("mine", [
-+        '{"v":1,"archived":[{}]}',
-+        '{"v":1,"archived":["local_b",3]}',
-+        '{"v":2,"archived":["local_b"]}',
-+        '{"archived":["local_b"]}',
-+    ])
-+    def test_an_archived_list_in_another_shape_is_set_aside(self, manager, stock, mine):
-+        theirs = '{"v":1,"archived":["local_a"]}'
-+        target, aside = self._archived(manager, stock, mine, theirs)
-+        assert target.read_text() == theirs
-+        assert [p.read_text() for p in aside] == [mine]
-+
-+    def test_archived_lists_are_not_unioned_while_the_stock_app_is_open(self, manager, stock):
-+        """The app rewrites its list from memory; a union written under it
-+        could drop a session it archived in between."""
-+        mine, theirs = '{"v":1,"archived":["local_b"]}', '{"v":1,"archived":["local_a"]}'
-+        with patch.object(desktop, "stock_instance_running", return_value=True):
-+            target, aside = self._archived(manager, stock, mine, theirs)
-+        assert target.read_text() == theirs
-+        assert [p.read_text() for p in aside] == [mine]
-+
-     def test_link_elsewhere_is_repointed(self, manager, stock, tmp_path):
-         data_dir = manager.data_dir("1", "account1@example.com")
-         data_dir.mkdir(parents=True)
-@@ -519,25 +565,606 @@ class TestSharedState:
-         assert (data_dir / "spaces-present").is_dir()
-         assert not (data_dir / "spaces-present").is_symlink()
- 
--    def test_windows_keeps_the_profile_private(self, manager, stock):
--        manager.platform = Platform.WINDOWS
-+    def test_a_volume_without_directory_links_keeps_the_profile_private(
-+        self, manager, stock, capsys
-+    ):
-         data_dir = manager.data_dir("1", "account1@example.com")
--        data_dir.mkdir(parents=True)
--        manager.sync_shared_state(data_dir)
--        assert not any((data_dir / n).exists() for n in desktop.SHARED_STATE_ITEMS)
-+        (data_dir / "claude-code-sessions").mkdir(parents=True)
-+        with patch.object(desktop, "can_junction", return_value=False):
-+            manager.sync_shared_state(data_dir, "1")
-+        assert (data_dir / "claude-code-sessions").is_dir()
-+        assert not any((data_dir / n).is_symlink() for n in desktop.SHARED_STATE_ITEMS)
-+        assert "not sharing sessions" in _plain(capsys.readouterr().out)
- 
-     def test_open_syncs_before_launch_only_when_not_running(self, manager):
-         with patch.object(desktop, "running_pids", return_value=[]), \
-              patch.object(desktop, "launch"), \
-              patch.object(manager, "sync_shared_state") as sync:
-             manager.open(["1"])
--        sync.assert_called_once_with(manager.data_dir("1", "account1@example.com"))
-+        sync.assert_called_once_with(manager.data_dir("1", "account1@example.com"), "1")
-         with patch.object(desktop, "running_pids", return_value=[4]), \
-              patch.object(desktop, "activate"), \
-              patch.object(manager, "sync_shared_state") as sync:
-             manager.open(["1"])
-         sync.assert_not_called()
+     def test_an_open_window_is_brought_forward_with_its_state_left_alone(
+         self, manager, stock, monkeypatch
+@@ -473,6 +475,575 @@ class TestSharedState:
+         assert is_link(folder / "claude-code-sessions")
+         assert result.first_use is True and result.folder_unused is True
  
 +    @pytest.fixture
 +    def index(self, manager, stock):
-+        """Accounts 1 and 2 in their own orgs, the stock app signed in as 1."""
++        """Accounts 1 and 2 in their own orgs, the normal app signed in as 1."""
 +        data = manager.switcher._get_sequence_data()
 +        data["accounts"]["1"]["organizationUuid"] = "org-1"
 +        data["accounts"]["2"]["organizationUuid"] = "org-2"
@@ -1048,8 +701,7 @@ index f7242978f25a5b8fa565eb408c980000c386577e..4efe8e4e8d1dfc94f689e8d5134fc43e
 +            yield root
 +
 +    def _open(self, manager, number):
-+        email = f"account{number}@example.com"
-+        data_dir = manager.data_dir(number, email)
++        data_dir = manager.data_dir(number)
 +        data_dir.mkdir(parents=True, exist_ok=True)
 +        manager.sync_shared_state(data_dir, number)
 +        return data_dir
@@ -1073,6 +725,36 @@ index f7242978f25a5b8fa565eb408c980000c386577e..4efe8e4e8d1dfc94f689e8d5134fc43e
 +        assert not is_link(own)
 +        assert (own / "local_a.json").read_text() == "a"
 +        assert (index / "uuid-1" / "org-1" / "local_a.json").read_text() == "a"
++
++    def test_an_account_whose_folder_is_a_link_keeps_its_index_as_it_is(
++        self, manager, index, tmp_path
++    ):
++        """A linked folder is not among the windows looked at, so its
++        account's index is not synced on a guess that the window is closed."""
++        elsewhere = tmp_path / "elsewhere"
++        elsewhere.mkdir()
++        (elsewhere / "config.json").write_text("{}")
++        root = desktop.desktop_root(manager.switcher.backup_dir)
++        (root / "another").mkdir(parents=True)
++        make_dir_link(elsewhere, manager.data_dir("2"))
++        two = index / "uuid-2" / "org-2"
++        two.mkdir(parents=True)
++        (two / "local_b.json").write_text("b")
++        assert manager.sync_session_index() == 0
++        assert not (index / "uuid-1" / "org-1" / "local_b.json").exists()
++        assert os.listdir(two) == ["local_b.json"]
++
++    def test_the_normal_apps_account_with_a_linked_folder_is_not_known_closed(
++        self, manager, index, tmp_path
++    ):
++        self._open(manager, "2")
++        elsewhere = tmp_path / "elsewhere"
++        elsewhere.mkdir()
++        make_dir_link(elsewhere, manager.data_dir("1"))
++        with patch.object(desktop_index, "sync", return_value=0) as sync:
++            manager.sync_session_index()
++        live = {d.path.parent.name: d.live for d in sync.call_args.args[0]}
++        assert live == {"uuid-1": True, "uuid-2": False}
 +
 +    def test_the_newest_copy_wins_and_drops_the_archived_hint(self, manager, index):
 +        self._open(manager, "2")
@@ -1183,7 +865,7 @@ index f7242978f25a5b8fa565eb408c980000c386577e..4efe8e4e8d1dfc94f689e8d5134fc43e
 +        (one / "local_a.json").write_text("newer")
 +        os.utime(one / "local_a.json", ns=(1, 9_000_000_000_000_000_000))
 +        (one / "local_b.json").write_text("b")
-+        with patch.object(desktop, "running_pids", return_value=[7]):
++        with patch.object(desktop, "_copy_on", return_value=[7]):
 +            assert manager.sync_session_index() == 1
 +            assert manager.sync_session_index() == 0
 +        assert (two / "local_b.json").read_text() == "b"
@@ -1198,7 +880,7 @@ index f7242978f25a5b8fa565eb408c980000c386577e..4efe8e4e8d1dfc94f689e8d5134fc43e
 +        one = index / "uuid-1" / "org-1"
 +        two = index / "uuid-2" / "org-2"
 +        (one / "local_a.json").unlink()
-+        with patch.object(desktop, "running_pids", return_value=[7]):
++        with patch.object(desktop, "_copy_on", return_value=[7]):
 +            assert manager.sync_session_index() == 0
 +        assert (two / "local_a.json").read_text() == "a"
 +        assert not (one / "local_a.json").exists()
@@ -1212,49 +894,11 @@ index f7242978f25a5b8fa565eb408c980000c386577e..4efe8e4e8d1dfc94f689e8d5134fc43e
 +        two = index / "uuid-2" / "org-2"
 +        (two / "local_a.json").write_text("newer")
 +        os.utime(two / "local_a.json", ns=(1, 9_000_000_000_000_000_000))
-+        with patch.object(desktop, "stock_instance_running", return_value=True):
++        with patch.object(dm, "stock_copy", return_value=[7]):
 +            assert manager.sync_session_index() == 0
 +        assert (one / "local_a.json").read_text() == "a"
 +        assert manager.sync_session_index() == 1
 +        assert (one / "local_a.json").read_text() == "newer"
-+
-+    def test_a_window_it_cannot_check_counts_as_open(self, manager, stock, tmp_path):
-+        profile = tmp_path / "profile"
-+        with patch.object(desktop, "running_pids", side_effect=SessionError("no pgrep")):
-+            assert manager._window_open(profile, stock)
-+        with patch.object(desktop, "running_pids", return_value=[]):
-+            assert not manager._window_open(profile, stock)
-+        app = "/Applications/Claude.app/Contents/MacOS/Claude"
-+        with patch.object(desktop, "stock_instance_running", _stock_instance_running), \
-+             patch.object(manager, "app", return_value=PurePosixPath("/Applications/Claude.app")), \
-+             patch.object(desktop.subprocess, "run") as run:
-+            run.return_value = MagicMock(stdout=f"{app} --user-data-dir=/x\n", returncode=0)
-+            assert not manager._window_open(stock, stock)
-+            run.return_value = MagicMock(stdout=f"{app}\n", returncode=0)
-+            assert manager._window_open(stock, stock)
-+            run.return_value = MagicMock(stdout="", stderr="ps: no", returncode=1)
-+            assert manager._window_open(stock, stock)
-+            run.side_effect = subprocess.TimeoutExpired("ps", 10)
-+            assert manager._window_open(stock, stock)
-+            run.reset_mock(side_effect=True)
-+            manager.platform = Platform.WINDOWS
-+            assert manager._window_open(stock, stock)
-+            run.assert_not_called()
-+
-+    def test_the_stock_app_counts_wherever_it_runs_from(self, manager, stock):
-+        """``desktop.appPath`` may name another copy of the app while the
-+        stock one runs from its usual place."""
-+        usual = PurePosixPath("/Applications/Claude.app")
-+        with patch.object(desktop, "stock_instance_running", _stock_instance_running), \
-+             patch.object(manager, "app", return_value=PurePosixPath("/opt/Claude.app")), \
-+             patch.object(desktop, "default_app_candidates", return_value=[usual]), \
-+             patch.object(desktop.subprocess, "run") as run:
-+            run.return_value = MagicMock(stdout=f"{usual}/Contents/MacOS/Claude\n", returncode=0)
-+            assert manager._window_open(stock, stock)
-+            run.return_value = MagicMock(stdout="/opt/Claude.app/Contents/MacOS/Claude\n", returncode=0)
-+            assert manager._window_open(stock, stock)
-+            run.return_value = MagicMock(stdout="", returncode=0)
-+            assert not manager._window_open(stock, stock)
 +
 +    def test_an_unknown_stock_account_keeps_every_index_open_while_it_runs(
 +        self, manager, index, stock
@@ -1268,7 +912,7 @@ index f7242978f25a5b8fa565eb408c980000c386577e..4efe8e4e8d1dfc94f689e8d5134fc43e
 +        (one / "local_a.json").write_text("newer")
 +        os.utime(one / "local_a.json", ns=(1, 9_000_000_000_000_000_000))
 +        (stock / "config.json").write_text("{")
-+        with patch.object(desktop, "stock_instance_running", return_value=True):
++        with patch.object(dm, "stock_copy", return_value=[7]):
 +            assert manager.sync_session_index() == 0
 +        assert (two / "local_a.json").read_text() == "a"
 +        assert manager.sync_session_index() == 1
@@ -1282,12 +926,12 @@ index f7242978f25a5b8fa565eb408c980000c386577e..4efe8e4e8d1dfc94f689e8d5134fc43e
 +        (one / "local_a.json").write_text("newer")
 +        os.utime(one / "local_a.json", ns=(1, 9_000_000_000_000_000_000))
 +        (stock / "config.json").unlink()
-+        with patch.object(desktop, "stock_instance_running", return_value=True):
++        with patch.object(dm, "stock_copy", return_value=[7]):
 +            assert manager.sync_session_index() == 1
 +        assert (two / "local_a.json").read_text() == "newer"
 +
 +    def _state(self, manager):
-+        return manager.switcher.backup_dir / "desktop" / desktop.SESSION_SYNC_STATE
++        return manager.switcher.backup_dir / "desktop" / dm.SESSION_SYNC_STATE
 +
 +    def test_the_windows_are_looked_at_under_the_sync_lock(self, manager, index):
 +        """A sync that waited for another one, or for a window being opened,
@@ -1295,7 +939,7 @@ index f7242978f25a5b8fa565eb408c980000c386577e..4efe8e4e8d1dfc94f689e8d5134fc43e
 +        self._open(manager, "2")
 +        held = []
 +
-+        def look(window, stock):
++        def look(window):
 +            other = desktop_index.lock(self._state(manager))
 +            held.append(not other.acquire(timeout=0))
 +            other.release()
@@ -1541,6 +1185,7 @@ index f7242978f25a5b8fa565eb408c980000c386577e..4efe8e4e8d1dfc94f689e8d5134fc43e
 +        assert manager.sync_session_index() == 1
 +        assert (two / "local_b.json").read_text() == "b"
 +
++
 +    def test_the_only_org_dir_stands_in_for_an_unknown_org(self, manager, index):
 +        manager.switcher._get_sequence_data()["accounts"]["2"]["organizationUuid"] = ""
 +        (index / "uuid-2" / "personal").mkdir(parents=True)
@@ -1610,48 +1255,30 @@ index f7242978f25a5b8fa565eb408c980000c386577e..4efe8e4e8d1dfc94f689e8d5134fc43e
 +        assert {n: (two / n).read_text() for n in before} == before
 +        assert {p.name: p.read_text() for p in (pretty, gone, folder)} == before
 +
-     def test_stock_profile_location_per_platform(self, tmp_path, monkeypatch):
-         home = Path.home()
-         assert desktop.default_user_data_dir(Platform.MACOS) == (
-@@ -617,6 +1244,24 @@ class TestStockLoginGuard:
-             assert not desktop.stock_instance_running(app, Platform.MACOS)
-         assert run.call_args.args[0][:2] == ["ps", "-axo"]
  
-+    def test_strict_stock_check_refuses_to_read_a_failed_listing_as_closed(self):
-+        app = PurePosixPath("/Applications/Claude.app")
-+        with patch.object(desktop.subprocess, "run") as run:
-+            run.return_value = MagicMock(stdout="", stderr="", returncode=1)
-+            assert not desktop.stock_instance_running(app, Platform.MACOS)
-+            with pytest.raises(SessionError, match="exit status 1"):
-+                desktop.stock_instance_running(app, Platform.MACOS, strict=True)
-+            run.side_effect = subprocess.TimeoutExpired("ps", 10)
-+            assert not desktop.stock_instance_running(app, Platform.MACOS)
-+            with pytest.raises(SessionError):
-+                desktop.stock_instance_running(app, Platform.MACOS, strict=True)
-+            run.side_effect = None
-+            run.return_value = MagicMock(stdout="", returncode=0)
-+            assert not desktop.stock_instance_running(app, Platform.MACOS, strict=True)
-+        assert not desktop.stock_instance_running(app, Platform.WINDOWS)
-+        with pytest.raises(SessionError):
-+            desktop.stock_instance_running(app, Platform.WINDOWS, strict=True)
-+
-     def test_stock_instance_ignores_what_another_profile_runs(self):
-         # Everything a window on another profile leaves in the process
-         # list without the flag, plus the host Chrome starts on its own.
-@@ -650,6 +1295,16 @@ class TestStockLoginGuard:
-                 run.return_value = MagicMock(stdout=others + stock)
-                 assert desktop.stock_instance_running(app, Platform.LINUX)
+ class TestStock:
+     def test_data_folder_per_platform(self, tmp_path, monkeypatch):
+@@ -522,6 +1093,23 @@ class TestStock:
+         assert dm.stock_copy() is True
+         assert asked == [tmp_path / "Claude"]
  
-+    def test_strict_stock_uuid_tells_unreadable_from_no_account(self, tmp_path):
-+        assert desktop.stock_account_uuid(tmp_path, strict=True) is None
++    def test_strict_account_lookup_tells_unreadable_from_no_account(self, tmp_path):
++        assert dm.stock_account_uuid(tmp_path, strict=True) is None
 +        (tmp_path / "config.json").write_text("{}")
-+        assert desktop.stock_account_uuid(tmp_path, strict=True) is None
++        assert dm.stock_account_uuid(tmp_path, strict=True) is None
 +        for raw in (b"{", b"\xff"):
 +            (tmp_path / "config.json").write_bytes(raw)
-+            assert desktop.stock_account_uuid(tmp_path) is None
++            assert dm.stock_account_uuid(tmp_path) is None
 +            with pytest.raises(SessionError):
-+                desktop.stock_account_uuid(tmp_path, strict=True)
++                dm.stock_account_uuid(tmp_path, strict=True)
 +
-     def test_stock_uuid_reads_config_json(self, tmp_path):
-         assert desktop.stock_account_uuid(tmp_path) is None
-         (tmp_path / "config.json").write_text("not json")
++    def test_account_lookup_reads_config_json(self, tmp_path):
++        assert dm.stock_account_uuid(tmp_path) is None
++        (tmp_path / "config.json").write_text("not json")
++        assert dm.stock_account_uuid(tmp_path) is None
++        (tmp_path / "config.json").write_text(json.dumps({"lastKnownAccountUuid": "u-1"}))
++        assert dm.stock_account_uuid(tmp_path) == "u-1"
++
+     @pytest.mark.parametrize("copy, is_open", [([], False), ([4], True), (None, True)])
+     def test_not_knowing_reads_as_open(self, manager, stock, copy, is_open):
+         with patch.object(dm, "stock_copy", return_value=copy), \

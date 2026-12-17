@@ -62,137 +62,135 @@ profile's database and three files are copied under
 `history-conflicts/desktop-envs-<profile>/` before anything is written
 (the newest three runs are kept) and put back if a step fails.
 
+diff --git a/docs/desktop.md b/docs/desktop.md
+index 10211a4c8305d5cc1314756e038030c899b18345..e6e2dde7f5a2a05bb83b8bf851a29b686ee7395a 100644
+--- a/docs/desktop.md
++++ b/docs/desktop.md
+@@ -71,6 +71,12 @@ The terminal does list them: `claude --resume` in the project's folder shows a c
+ 
+ Read in the app's code, not tried: a copy on its own data folder turns off the local pairing with the Claude in Chrome extension.
+ 
++## Environments
++
++The Code tab's environments (a named folder or SSH target with its model, effort and worktree choices) belong to the account that created them, and the app keeps them inside its data folder under the account, where no link reaches them. `cswap desktop --sync-envs 2 --from 1` replaces account 2's environments with a copy of account 1's: the environments, the settings remembered per folder, the SSH connections they name and, on macOS, their environment variables. `--all` does it for every other account, and `cswap config set desktop.envSource 1` names the account to copy from when `--from` is left out.
++
++It is a replacement, not a merge. The target's windows must be closed, and so must the normal app when it is signed in to the target. What the target had is copied under `history-conflicts/` in the backup directory first, and put back if a step fails. Copying per-environment variables reads the app's Safe Storage key from the Keychain, and macOS asks before it hands the key over.
++
+ ## Where the data is
+ 
+ Each account's window has a folder in `desktop/` under the [backup directory](../README.md#data-locations), named after the account's email. It holds that window's sign-in, its list of conversations and the Claude Code the app downloads for its Code tab, which makes it several hundred megabytes.
 diff --git a/src/claude_swap/cli.py b/src/claude_swap/cli.py
-index 619de11bc035e96f7f237100eac841f02c288c75..bd7b7e50faff2f0195ea8f1d6febbd189d00eaaf 100644
+index f34bf8c3c08256db77884c0335d9e536aec9bdec..98c2933a4bb40aa8becd09f7c28a016257c8d6c6 100644
 --- a/src/claude_swap/cli.py
 +++ b/src/claude_swap/cli.py
-@@ -443,7 +443,7 @@ def _refresh_command(argv: list[str]) -> None:
+@@ -940,12 +940,14 @@ def _desktop_open_each(identifiers: list[str], debug: bool = False) -> int:
  
  
- def _desktop_command(argv: list[str]) -> None:
--    """Handle `cswap desktop [num|email ...] [--all] [--quit]`.
-+    """Handle `cswap desktop [num|email ...] [--all] [--quit | --sync-envs]`.
+ def _desktop_windows_command(argv: list[str]) -> None:
+-    """Handle `cswap desktop [NUM|EMAIL ...] [--all] [--quit | --restart]`.
++    """Handle `cswap desktop [NUM|EMAIL ...] [--all] [--quit | --restart |
++    --sync-envs]`.
  
-     Claude Desktop keeps one login per profile, so a second account means
-     signing the first one out. Each stored account gets its own permanent
-@@ -461,9 +461,14 @@ def _desktop_command(argv: list[str]) -> None:
-             "shows a sign-in: sign in to that account once, and it stays "
-             "signed in. Several accounts can be open at once. The Code tab's "
-             "local sessions are shared with the stock profile (setting "
--            "desktop.shareSessions; not on Windows). With no account: list "
--            "each account's window. Exits 1 if any account could not be "
--            "opened."
-+            "desktop.shareSessions; not on Windows). --sync-envs replaces an "
-+            "account's Code tab environments (local and SSH, with their "
-+            "settings, SSH connections and, on macOS, environment variables) "
-+            "with a copy of another account's, named by --from or the "
-+            "desktop.envSource setting; the target's windows must be closed, "
-+            "and its previous state is kept in the backup directory. With no "
-+            "account: list each account's window. Exits 1 if any account "
-+            "could not be opened or synced."
+     A bare `cswap desktop`, one account, and `--delete` are
+     ``_desktop_command``'s, which gets the arguments as they came. Several
+     accounts and `--all` open one window each through it. What closes a
+-    window is in ``desktop_manager.py``.
++    window is in ``desktop_manager.py``, and what copies an account's Code
++    tab environments in ``desktop_envs.py``.
+     """
+     parser = argparse.ArgumentParser(
+         prog=f"{_prog_name()} desktop",
+@@ -955,9 +957,14 @@ def _desktop_windows_command(argv: list[str]) -> None:
+             "accounts' windows. Each window keeps its own sign-in: you sign "
+             "in there once. Several accounts, or --all, open one window "
+             "each. --quit closes the given accounts' windows and --restart "
+-            "closes and reopens them. With no account, lists the windows. "
+-            "Exits 1 if any account could not be opened, closed or "
+-            "restarted."
++            "closes and reopens them. --sync-envs replaces an account's Code "
++            "tab environments (local and SSH, with their settings, SSH "
++            "connections and, on macOS, environment variables) with a copy "
++            "of another account's, named by --from or the desktop.envSource "
++            "setting; the target's windows must be closed, and its previous "
++            "state is kept in the backup directory. With no account, lists "
++            "the windows. Exits 1 if any account could not be opened, "
++            "closed, restarted or synced."
          ),
          formatter_class=argparse.RawDescriptionHelpFormatter,
          epilog="""
-@@ -473,6 +478,9 @@ Examples:
-   cswap desktop work personal   # by alias or email; several at once
-   cswap desktop --all           # every account, one window each
-   cswap desktop --quit 2        # close account 2's window
+@@ -970,6 +977,9 @@ Examples:
+   cswap desktop --quit 2          # close account 2's window
+   cswap desktop --quit --all      # close every window
+   cswap desktop --restart 2       # close it and open it again
 +  cswap desktop --sync-envs 2 --from 1   # account 2 gets a copy of account 1's environments
 +  cswap desktop --sync-envs --all        # every other account follows desktop.envSource
 +  cswap config set desktop.envSource 1   # the account --sync-envs copies from by default
-   cswap config set desktop.appPath /path/to/Claude.app   # non-standard install
+   cswap desktop 2 --delete        # delete account 2's desktop folder
          """,
      )
-@@ -489,12 +497,31 @@ Examples:
-         "--quit", action="store_true",
-         help="Close the given accounts' windows instead of opening them",
+@@ -990,6 +1000,16 @@ Examples:
+         help="Close and reopen the given accounts' windows; with --all, the "
+         "windows that are open",
      )
 +    parser.add_argument(
 +        "--sync-envs", action="store_true",
-+        help=(
-+            "Replace the given accounts' Code tab environments with a copy "
-+            "of the --from account's"
-+        ),
++        help="Replace the given accounts' Code tab environments with a copy "
++        "of the --from account's",
 +    )
 +    parser.add_argument(
-+        "--from", dest="source", metavar="num|email",
-+        help=(
-+            "With --sync-envs: the account to copy environments from "
-+            "(default: the desktop.envSource setting)"
-+        ),
++        "--from", dest="source", metavar="NUM|EMAIL",
++        help="With --sync-envs: the account to copy environments from "
++        "(default: the desktop.envSource setting)",
 +    )
-     parser.add_argument("--debug", action="store_true", help="Enable debug logging")
+     parser.add_argument(
+         "--delete",
+         action="store_true",
+@@ -1000,12 +1020,17 @@ Examples:
      args = parser.parse_args(argv)
      if args.all and args.accounts:
          parser.error("--all takes no accounts")
--    if args.quit and not (args.all or args.accounts):
--        parser.error("--quit needs an account or --all")
-+    if args.quit and args.sync_envs:
-+        parser.error("--quit and --sync-envs are exclusive")
-+    for flag in ("quit", "sync_envs"):
-+        if getattr(args, flag) and not (args.all or args.accounts):
+-    if args.quit and args.restart:
+-        parser.error("--quit and --restart are exclusive")
+-    for flag in ("quit", "restart"):
++    if args.quit + args.restart + args.sync_envs > 1:
++        parser.error("--quit, --restart and --sync-envs are exclusive")
++    for flag in ("quit", "restart", "sync_envs"):
+         if getattr(args, flag) and not (args.all or args.accounts):
+-            parser.error(f"--{flag} needs an account or --all")
+-    several = args.all or args.quit or args.restart or len(args.accounts) > 1
 +            parser.error(f"--{flag.replace('_', '-')} needs an account or --all")
 +    if args.source is not None and not args.sync_envs:
 +        parser.error("--from only applies to --sync-envs")
- 
-     try:
-         switcher = ClaudeAccountSwitcher(debug=args.debug)
-@@ -505,6 +532,8 @@ Examples:
++    several = (
++        args.all or args.quit or args.restart or args.sync_envs
++        or len(args.accounts) > 1
++    )
+     if args.delete and several:
+         parser.error("--delete takes one account and no other option")
+     if not several:
+@@ -1023,6 +1048,8 @@ Examples:
          manager = DesktopManager(switcher)
          if args.quit:
              code = manager.quit(args.accounts, args.all)
 +        elif args.sync_envs:
 +            code = manager.sync_envs(args.accounts, args.all, args.source)
-         elif args.all or args.accounts:
-             code = manager.open(args.accounts, args.all)
-         else:
-@@ -1772,6 +1801,7 @@ Commands:
-   %(prog)s desktop <num|email ...>    open Claude Desktop as an account, own window
+         elif args.restart:
+             code = manager.restart(
+                 args.accounts,
+@@ -2392,6 +2419,7 @@ Commands:
    %(prog)s desktop --all              one Claude Desktop window per account
    %(prog)s desktop --quit <num|email> close an account's Claude Desktop window
+   %(prog)s desktop --restart <num|email> close and reopen it
 +  %(prog)s desktop --sync-envs <num|email> --from <num|email>  copy an account's Code tab environments
-   %(prog)s desktop                    which accounts have a window open
+   %(prog)s desktop                    list the Claude Desktop windows
    %(prog)s chrome <num|email ...>     open Chrome as an account, own profile + extension
    %(prog)s chrome --all               one Chrome profile per account
-diff --git a/src/claude_swap/desktop.py b/src/claude_swap/desktop.py
-index 980868b2f626d1a92daa6f1c0c30a917e89d97d5..47db4e06a4f26aa163dbb6700a2e7ba9fbdc56be 100644
---- a/src/claude_swap/desktop.py
-+++ b/src/claude_swap/desktop.py
-@@ -22,6 +22,10 @@ Those directories are keyed by account UUID one level down, so every
- profile can share the stock install's copies: ``desktop.shareSessions``
- (default on) links them into the profile, merging anything the profile
- accumulated on its own first.
-+
-+The Code tab's environments are per account too, but live inside the
-+profile's ``localStorage`` under the account's UUID, where no link reaches
-+them; ``desktop_envs.py`` copies one account's onto another on request.
- """
- 
- from __future__ import annotations
-@@ -636,6 +640,17 @@ class DesktopManager:
-             "--all opens every account; --quit closes them."
-         ))
- 
-+    def sync_envs(
-+        self, identifiers: list[str], all_accounts: bool = False,
-+        source: str | None = None,
-+    ) -> int:
-+        """Replace the given accounts' Code tab environments with those of
-+        ``source`` (default: the ``desktop.envSource`` setting). See
-+        ``desktop_envs.sync``."""
-+        from claude_swap import desktop_envs
-+
-+        return desktop_envs.sync(self, identifiers, all_accounts, source)
-+
-     # -- shared state ------------------------------------------------------
- 
-     def sync_shared_state(self, data_dir: Path) -> None:
 diff --git a/src/claude_swap/desktop_envs.py b/src/claude_swap/desktop_envs.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..f7a1f456288fcc19be53b15ec97e28eceb379a0b
+index 0000000000000000000000000000000000000000..258659e423184986b957b407ca28006091006cea
 --- /dev/null
 +++ b/src/claude_swap/desktop_envs.py
-@@ -0,0 +1,740 @@
+@@ -0,0 +1,738 @@
 +"""Give one account's Claude Desktop the Code tab environments of another.
 +
 +An environment (a named folder or SSH target with its model, effort and
@@ -246,7 +244,7 @@ index 0000000000000000000000000000000000000000..f7a1f456288fcc19be53b15ec97e28ec
 +from pathlib import Path
 +from typing import TYPE_CHECKING
 +
-+from claude_swap import desktop, leveldb, macos_keychain
++from claude_swap import desktop, desktop_manager, leveldb, macos_keychain
 +from claude_swap.exceptions import AccountNotFoundError, ConfigError, SessionError
 +from claude_swap.fsutil import atomic_write_bytes
 +from claude_swap.models import Platform
@@ -254,7 +252,7 @@ index 0000000000000000000000000000000000000000..f7a1f456288fcc19be53b15ec97e28ec
 +from claude_swap.session import QUARANTINE_DIRNAME
 +
 +if TYPE_CHECKING:
-+    from claude_swap.desktop import DesktopManager
++    from claude_swap.desktop_manager import DesktopManager
 +
 +LEVELDB_PARTS = ("Local Storage", "leveldb")
 +STORE_ORIGIN = "https://claude.ai"
@@ -531,7 +529,7 @@ index 0000000000000000000000000000000000000000..f7a1f456288fcc19be53b15ec97e28ec
 +        holds its lock, and reading the file would open and close a second
 +        descriptor of it, which drops a POSIX lock (see
 +        ``leveldb.locked``)."""
-+        desktop.DesktopManager._mkdir_private(self.dest)
++        desktop_manager.DesktopManager._mkdir_private(self.dest)
 +        shutil.copytree(
 +            leveldb_dir(self.data_dir), self.dest / "leveldb",
 +            ignore=shutil.ignore_patterns("LOCK"),
@@ -717,7 +715,7 @@ index 0000000000000000000000000000000000000000..f7a1f456288fcc19be53b15ec97e28ec
 +    directory = leveldb_dir(data_dir)
 +    try:
 +        with leveldb.locked(directory):
-+            if stock and desktop.stock_account_uuid(data_dir) != account_uuid:
++            if stock and desktop_manager.stock_account_uuid(data_dir) != account_uuid:
 +                raise SessionError(
 +                    "the stock profile is no longer signed in as this account; "
 +                    "nothing was changed"
@@ -768,44 +766,42 @@ index 0000000000000000000000000000000000000000..f7a1f456288fcc19be53b15ec97e28ec
 +    stock: bool
 +
 +
-+def account_homes(manager: DesktopManager, number: str, email: str) -> list[Home]:
++def account_homes(manager: DesktopManager, number: str) -> list[Home]:
 +    """The profiles that hold the account's environments, the stock profile
 +    first: the one Claude Desktop uses when opened normally, when it is
 +    signed in as this account, then the account's own ``cswap desktop``
 +    profile. Only profiles the app has run in (they have the database)."""
 +    homes = []
 +    account_uuid = manager._account_uuid(number)
-+    stock = desktop.default_user_data_dir(manager.platform)
++    stock = desktop_manager.stock_dir()
 +    if (
 +        account_uuid
-+        and desktop.stock_account_uuid(stock) == account_uuid
++        and desktop_manager.stock_account_uuid(stock) == account_uuid
 +        and (leveldb_dir(stock) / "CURRENT").is_file()
 +    ):
 +        homes.append(Home(stock, True))
-+    own = manager.data_dir(number, email)
++    own = manager.data_dir(number)
 +    if (leveldb_dir(own) / "CURRENT").is_file():
 +        homes.append(Home(own, False))
 +    return homes
 +
 +
-+def _open_reason(manager: DesktopManager, home: Home, number: str) -> str | None:
-+    """Why the profile cannot be written right now, or None."""
++def _open_reason(home: Home, number: str) -> str | None:
++    """Why the profile cannot be written right now, or None. Where it
++    cannot be told whether the app runs on it, the database lock decides."""
 +    if home.stock:
-+        try:
-+            running = desktop.stock_instance_running(manager.app(), manager.platform)
-+        except ConfigError:
-+            running = False  # no app found: the database lock still decides
-+        if running:
++        if desktop_manager.stock_copy():
 +            return (
 +                "Claude Desktop is open on the stock profile, which is signed "
 +                "in as this account; quit it first"
 +            )
 +        return None
-+    pids = desktop.running_pids(home.data_dir, manager.platform)
-+    if pids:
++    copy = desktop._copy_on(home.data_dir)
++    if copy:
++        pids = f" (PID {', '.join(map(str, copy))})" if isinstance(copy, list) else ""
 +        return (
-+            f"Claude Desktop open (PID {', '.join(map(str, pids))}); close it "
-+            f"first ('cswap desktop --quit {number}')"
++            f"Claude Desktop open{pids}; close it first "
++            f"('cswap desktop --quit {number}')"
 +        )
 +    return None
 +
@@ -853,7 +849,7 @@ index 0000000000000000000000000000000000000000..f7a1f456288fcc19be53b15ec97e28ec
 +    src_uuid = manager._account_uuid(src_number)
 +    safe_storage = SafeStorage(manager.platform)
 +    envs = env_why = None
-+    for home in account_homes(manager, src_number, src_email):
++    for home in account_homes(manager, src_number):
 +        envs, env_why = read_environments(home.data_dir, src_uuid, safe_storage)
 +        if envs is not None:
 +            break
@@ -886,12 +882,12 @@ index 0000000000000000000000000000000000000000..f7a1f456288fcc19be53b15ec97e28ec
 +            error(f"  {label}: no account UUID stored; run 'cswap add' for it again")
 +            failed = True
 +            continue
-+        homes = account_homes(manager, number, email)
++        homes = account_homes(manager, number)
 +        if not homes:
 +            print(f"  {label} {dimmed('never opened, nothing to sync')}")
 +            continue
 +        blocked = next(
-+            (why for home in homes if (why := _open_reason(manager, home, number))),
++            (why for home in homes if (why := _open_reason(home, number))),
 +            None,
 +        )
 +        if blocked:
@@ -933,6 +929,50 @@ index 0000000000000000000000000000000000000000..f7a1f456288fcc19be53b15ec97e28ec
 +            warning(f"     its environment variables were left as they were: {why}")
 +            failed = True
 +    return 1 if failed else 0
+diff --git a/src/claude_swap/desktop_manager.py b/src/claude_swap/desktop_manager.py
+index f58e3f3599a4019e9d65eda38e39f5376a54a11c..2ec9f340d7639d6478a08de4bce68c3137b76d9e 100644
+--- a/src/claude_swap/desktop_manager.py
++++ b/src/claude_swap/desktop_manager.py
+@@ -23,6 +23,10 @@ between the accounts' directories (``desktop_index.py``), so every window
+ lists the same sessions, and brings each window's worktree registry and
+ side-session notes up to date with the others'.
+ 
++The Code tab's environments are per account too, but live inside the data
++folder's ``localStorage`` under the account's uuid, where no link reaches
++them; ``desktop_envs.py`` copies one account's onto another on request.
++
+ **Closing.** The copy to close is found by the ``--user-data-dir=<folder>``
+ argument its processes carry (``chromium.py``): the main process is asked to
+ quit, and every process of the copy is ended once
+@@ -160,6 +164,10 @@ class DesktopManager:
+         accounts = (self.switcher._get_sequence_data() or {}).get("accounts", {})
+         return self.switcher._desktop_dir(accounts.get(str(number), {}))
+ 
++    def _account_uuid(self, number: str) -> str:
++        data = self.switcher._get_sequence_data() or {}
++        return str(data.get("accounts", {}).get(number, {}).get("uuid", "") or "")
++
+     def _targets(
+         self, identifiers: list[str], all_accounts: bool,
+         report: Callable[[str], None] = error,
+@@ -272,6 +280,17 @@ class DesktopManager:
+             failed = bool(reopen(number)) or failed
+         return 1 if failed else 0
+ 
++    def sync_envs(
++        self, identifiers: list[str], all_accounts: bool = False,
++        source: str | None = None,
++    ) -> int:
++        """Replace the given accounts' Code tab environments with those of
++        ``source`` (default: the ``desktop.envSource`` setting). See
++        ``desktop_envs.sync``."""
++        from claude_swap import desktop_envs
++
++        return desktop_envs.sync(self, identifiers, all_accounts, source)
++
+     # -- shared state ------------------------------------------------------
+ 
+     def sync_shared_state(self, data_dir: Path, number: str | None = None) -> None:
 diff --git a/src/claude_swap/leveldb.py b/src/claude_swap/leveldb.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..6bc32ba76c73bf212916139938cd29ea883e0b61
@@ -1505,27 +1545,26 @@ index 0000000000000000000000000000000000000000..6bc32ba76c73bf212916139938cd29ea
 +    finally:
 +        handle.close()
 diff --git a/src/claude_swap/settings.py b/src/claude_swap/settings.py
-index 65309f718b708d32df71d043f15a1812d7dd1a52..edef6c0e4678ad093ca016d4e74a9a2658ce5f12 100644
+index aea20af34d76c87660c24c3cbba17740e4a470fc..03150172674863e1cc353b6bf4389e5505cedaf7 100644
 --- a/src/claude_swap/settings.py
 +++ b/src/claude_swap/settings.py
-@@ -142,10 +142,14 @@ class DesktopSettings:
-     tab's local sessions, agent-mode state, Spaces keys) from the stock
-     profile into every account's profile, so a window opened through cswap
-     lists the same local sessions as the stock app. Not on Windows.
+@@ -172,9 +172,13 @@ class DesktopSettings:
+     app's data folder into the folder of every account's window, so a
+     window opened with ``cswap desktop`` keeps that state where the normal
+     app keeps it.
 +    ``env_source`` names the account (number, alias or email) whose Code
 +    tab environments ``cswap desktop --sync-envs`` copies when no ``--from``
 +    is given.
      """
  
-     app_path: str | None = None
      share_sessions: bool = True
 +    env_source: str | None = None
  
  
  @dataclass(frozen=True)
-@@ -279,6 +283,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
+@@ -313,6 +317,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
              "desktop", "shareSessions", "share_sessions", "bool",
-             help="cswap desktop shares the stock profile's local sessions with every account",
+             help="cswap desktop shares the normal app's local sessions with every account's window",
          ),
 +        SettingSpec(
 +            "desktop", "envSource", "env_source", "string",
@@ -1534,11 +1573,11 @@ index 65309f718b708d32df71d043f15a1812d7dd1a52..edef6c0e4678ad093ca016d4e74a9a26
          SettingSpec(
              "chrome", "appPath", "app_path", "string",
              help="Browser that cswap chrome opens (default: the stock Google Chrome install)",
-@@ -647,7 +655,20 @@ def load_desktop_settings(backup_root: Path) -> DesktopSettings:
+@@ -837,7 +845,19 @@ def load_desktop_settings(backup_root: Path) -> DesktopSettings:
              share_sessions, default.share_sessions,
          )
          share_sessions = default.share_sessions
--    return DesktopSettings(app_path=app_path or None, share_sessions=share_sessions)
+-    return DesktopSettings(share_sessions=share_sessions)
 +    env_source = section.get("envSource", default.env_source)
 +    if isinstance(env_source, int) and not isinstance(env_source, bool):
 +        env_source = str(env_source)  # a bare slot number, hand-edited
@@ -1549,7 +1588,6 @@ index 65309f718b708d32df71d043f15a1812d7dd1a52..edef6c0e4678ad093ca016d4e74a9a26
 +        )
 +        env_source = default.env_source
 +    return DesktopSettings(
-+        app_path=app_path or None,
 +        share_sessions=share_sessions,
 +        env_source=env_source or None,
 +    )
@@ -1557,12 +1595,12 @@ index 65309f718b708d32df71d043f15a1812d7dd1a52..edef6c0e4678ad093ca016d4e74a9a26
  
  def load_chrome_settings(backup_root: Path) -> ChromeSettings:
 diff --git a/tests/test_config_cli.py b/tests/test_config_cli.py
-index aa0ca35b95b6e3f1832bb3e1a503b31edfc83316..b595632ec6f6c2891ae3d20eed8799889dca0841 100644
+index fb5e1d1eb0e9ec74e15e728001420634ea1a96d3..4a17b8c59393efeeed99ab2b33deb52b28589bdd 100644
 --- a/tests/test_config_cli.py
 +++ b/tests/test_config_cli.py
-@@ -57,12 +57,13 @@ class TestConfigList:
+@@ -59,12 +59,13 @@ class TestConfigList:
              "usage.fableProbe",
-             "desktop.appPath",
+             "usage.requestLog",
              "desktop.shareSessions",
 +            "desktop.envSource",
              "chrome.appPath",
@@ -1570,26 +1608,26 @@ index aa0ca35b95b6e3f1832bb3e1a503b31edfc83316..b595632ec6f6c2891ae3d20eed879988
              "chrome.followSwitch",
          ):
              assert key in out
--        assert out.count("(default)") == 20
-+        assert out.count("(default)") == 21
+-        assert out.count("(default)") == 21
++        assert out.count("(default)") == 22
  
      def test_set_key_not_marked_default(self, temp_home, capsys):
          _run(["set", "autoswitch.cooldownSeconds", "600"], capsys)
-@@ -89,7 +90,7 @@ class TestConfigList:
+@@ -91,7 +92,7 @@ class TestConfigList:
          assert payload["schemaVersion"] == 1
          assert payload["path"].endswith("settings.json")
          by_key = {entry["key"]: entry for entry in payload["settings"]}
--        assert len(by_key) == 20
-+        assert len(by_key) == 21
+-        assert len(by_key) == 21
++        assert len(by_key) == 22
+         assert by_key["claude.disableAccountDialog"]["value"] is False
+         assert by_key["claude.disableAccountDialog"]["isSet"] is False
          assert by_key["autoswitch.threshold"]["value"] == 90.0
-         assert by_key["autoswitch.threshold"]["isSet"] is False
-         # An unset weekly line reports null, not the threshold it falls back
 diff --git a/tests/test_desktop_envs.py b/tests/test_desktop_envs.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..73a1091a3202d391b31a60f5d713af4839a72fe8
+index 0000000000000000000000000000000000000000..f6c6989dda81916ea377369fb319317a863306e1
 --- /dev/null
 +++ b/tests/test_desktop_envs.py
-@@ -0,0 +1,748 @@
+@@ -0,0 +1,756 @@
 +"""``cswap desktop --sync-envs``: one account's Code tab environments
 +replace another's.
 +
@@ -1618,7 +1656,8 @@ index 0000000000000000000000000000000000000000..73a1091a3202d391b31a60f5d713af48
 +import pytest
 +
 +from claude_swap import cli, desktop, desktop_envs, leveldb
-+from claude_swap.desktop import DesktopManager
++from claude_swap import desktop_manager as dm
++from claude_swap.desktop_manager import DesktopManager
 +from claude_swap.desktop_envs import (
 +    ENV_FILE,
 +    MIRROR_FILE,
@@ -1679,27 +1718,27 @@ index 0000000000000000000000000000000000000000..73a1091a3202d391b31a60f5d713af48
 +
 +
 +@pytest.fixture
-+def stock(tmp_path):
++def stock(tmp_path, monkeypatch):
 +    """The stock profile's location, signed in as nobody until a test
 +    writes its ``config.json``."""
 +    path = tmp_path / "Application Support" / "Claude"
-+    with patch.object(desktop, "default_user_data_dir", return_value=path):
-+        yield path
++    monkeypatch.setattr(dm, "stock_dir", lambda: path)
++    return path
 +
 +
 +@pytest.fixture
-+def manager(switcher, stock, tmp_path):
++def manager(switcher, stock, monkeypatch):
 +    """A manager on macOS with every window closed unless a test says so."""
++    monkeypatch.setattr(desktop, "supported", lambda: True)
++    monkeypatch.setattr(desktop, "_windows", lambda: False)
++    monkeypatch.setattr(desktop, "_process_list", lambda: [])
 +    m = DesktopManager(switcher)
 +    m.platform = Platform.MACOS
-+    m._app = tmp_path / "Claude.app"
-+    with patch.object(desktop, "running_pids", return_value=[]), \
-+         patch.object(desktop, "stock_instance_running", return_value=False):
-+        yield m
++    return m
 +
 +
 +def _own(manager, number: str) -> Path:
-+    return manager.data_dir(number, f"account{number}@example.com")
++    return manager.data_dir(number)
 +
 +
 +def _sign_stock_in(stock: Path, account_uuid: str) -> None:
@@ -1791,7 +1830,7 @@ index 0000000000000000000000000000000000000000..73a1091a3202d391b31a60f5d713af48
 +
 +    def test_an_open_window_is_refused_and_left_alone(self, manager, capsys):
 +        two = _profile(_own(manager, "2"), {"uuid-2": _store("mine")})
-+        with patch.object(desktop, "running_pids", return_value=[41, 42]):
++        with patch.object(desktop, "_copy_on", return_value=[41, 42]):
 +            assert manager.sync_envs(["2"], source="1") == 1
 +        assert _entries(two)[store_key("uuid-2")] == _store("mine")
 +        err = _plain(capsys.readouterr().err)
@@ -1804,7 +1843,7 @@ index 0000000000000000000000000000000000000000..73a1091a3202d391b31a60f5d713af48
 +        _sign_stock_in(stock, "uuid-2")
 +        _profile(stock, {"uuid-2": _store("mine")})
 +        own = _profile(_own(manager, "2"), {"uuid-2": _store("mine too")})
-+        with patch.object(desktop, "stock_instance_running", return_value=True):
++        with patch.object(dm, "stock_copy", return_value=[7]):
 +            assert manager.sync_envs(["2"], source="1") == 1
 +        assert _entries(stock)[store_key("uuid-2")] == _store("mine")
 +        assert _entries(own)[store_key("uuid-2")] == _store("mine too")
@@ -1882,7 +1921,7 @@ index 0000000000000000000000000000000000000000..73a1091a3202d391b31a60f5d713af48
 +        assert _entries(own)[store_key("uuid-2")] == _store("mine too")
 +        captured = capsys.readouterr()
 +        assert (
-+            "profile 2-account2_example.com: in use by another process; "
++            f"profile {own.name}: in use by another process; "
 +            "nothing was changed"
 +        ) in _plain(captured.err)
 +        out = _plain(captured.out)
@@ -2055,7 +2094,10 @@ index 0000000000000000000000000000000000000000..73a1091a3202d391b31a60f5d713af48
 +        (_own(manager, "1") / SSH_FILE).write_text('{"configs": [{"id": "box"}]}')
 +
 +    def _runs(self, manager) -> list[Path]:
-+        root = manager.switcher.backup_dir / "history-conflicts" / "desktop-envs-2-account2_example.com"
++        root = (
++            manager.switcher.backup_dir / "history-conflicts"
++            / f"desktop-envs-{_own(manager, '2').name}"
++        )
 +        return sorted(root.iterdir()) if root.is_dir() else []
 +
 +    def test_the_previous_state_is_kept(self, manager):
@@ -2295,12 +2337,16 @@ index 0000000000000000000000000000000000000000..73a1091a3202d391b31a60f5d713af48
 +
 +
 +class TestCli:
++    @pytest.fixture(autouse=True)
++    def supported(self, monkeypatch):
++        monkeypatch.setattr(desktop, "supported", lambda: True)
++
 +    def _run(self, argv):
 +        with patch("claude_swap.cli.ClaudeAccountSwitcher"), \
 +             patch("claude_swap.cli._guard_root"), \
-+             patch("claude_swap.desktop.DesktopManager") as cls:
++             patch("claude_swap.desktop_manager.DesktopManager") as cls:
 +            cls.return_value.sync_envs.return_value = 0
-+            cli._desktop_command(argv)
++            cli._desktop_windows_command(argv)
 +        return cls.return_value
 +
 +    def test_routes_to_the_manager(self, temp_home):
@@ -2315,21 +2361,21 @@ index 0000000000000000000000000000000000000000..73a1091a3202d391b31a60f5d713af48
 +    def test_exit_code_follows_the_manager(self, temp_home):
 +        with patch("claude_swap.cli.ClaudeAccountSwitcher"), \
 +             patch("claude_swap.cli._guard_root"), \
-+             patch("claude_swap.desktop.DesktopManager") as cls:
++             patch("claude_swap.desktop_manager.DesktopManager") as cls:
 +            cls.return_value.sync_envs.return_value = 1
 +            with pytest.raises(SystemExit) as exc:
-+                cli._desktop_command(["--sync-envs", "2", "--from", "1"])
++                cli._desktop_windows_command(["--sync-envs", "2", "--from", "1"])
 +        assert exc.value.code == 1
 +
 +    @pytest.mark.parametrize("argv, message", [
 +        (["--sync-envs"], "--sync-envs needs an account or --all"),
-+        (["--sync-envs", "--quit", "2"], "--quit and --sync-envs are exclusive"),
++        (["--sync-envs", "--quit", "2"], "--quit, --restart and --sync-envs are exclusive"),
 +        (["2", "--from", "1"], "--from only applies to --sync-envs"),
 +        (["2", "--from", ""], "--from only applies to --sync-envs"),
 +    ])
 +    def test_usage_errors(self, temp_home, capsys, argv, message):
 +        with pytest.raises(SystemExit) as exc:
-+            cli._desktop_command(argv)
++            cli._desktop_windows_command(argv)
 +        assert exc.value.code == 2
 +        assert message in capsys.readouterr().err
 +
@@ -2338,6 +2384,19 @@ index 0000000000000000000000000000000000000000..73a1091a3202d391b31a60f5d713af48
 +             pytest.raises(SystemExit):
 +            cli.main()
 +        assert "desktop --sync-envs <num|email> --from <num|email>" in capsys.readouterr().out
+diff --git a/tests/test_desktop_manager.py b/tests/test_desktop_manager.py
+index 0b98facb1bebce4f1f275a362cae0d2b4142069b..dcf5131f98be2bf188e6b75bb268d451c035e728 100644
+--- a/tests/test_desktop_manager.py
++++ b/tests/test_desktop_manager.py
+@@ -1430,7 +1430,7 @@ class TestCli:
+     @pytest.mark.parametrize("argv, message", [
+         (["--quit"], "--quit needs an account or --all"),
+         (["--restart"], "--restart needs an account or --all"),
+-        (["--quit", "--restart", "1"], "exclusive"),
++        (["--quit", "--restart", "1"], "--quit, --restart and --sync-envs are exclusive"),
+         (["--all", "1"], "--all takes no accounts"),
+         (["--delete", "1", "2"], "--delete takes one account"),
+         (["--delete", "--all"], "--delete takes one account"),
 diff --git a/tests/test_leveldb.py b/tests/test_leveldb.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..0d9e6101b576af1f7cc833d8aefa990eca21fd56
