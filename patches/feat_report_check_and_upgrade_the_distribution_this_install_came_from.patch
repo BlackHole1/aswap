@@ -47,10 +47,10 @@ index 8757fd107fb185fdece5753601164e475466b0de..6b9095b5167d031365aa00da0a7b40df
  from claude_swap.switcher import ClaudeAccountSwitcher
  
 diff --git a/src/claude_swap/cli.py b/src/claude_swap/cli.py
-index 0a8f231209610e0cf5054d78fc515d26e8fdda01..e6c02594c4fdf0335f6fad087a5336200b22a2d3 100644
+index 694b2a4ddcaf376537bb8452cbd161815a9146f6..7de59afcfc6dcc32b6b8f002ad2bf0d0072fbfed 100644
 --- a/src/claude_swap/cli.py
 +++ b/src/claude_swap/cli.py
-@@ -1222,15 +1222,17 @@ def _menubar_extra_missing() -> str | None:
+@@ -1788,15 +1788,17 @@ def _menubar_extra_missing() -> str | None:
  
      if importlib.util.find_spec("rumps") is not None:
          return None
@@ -128,10 +128,10 @@ index 0000000000000000000000000000000000000000..9af00e281d7d7f366857db2cc71a9e97
 +    install ``claude-swap[menubar]`` would put the other project in place."""
 +    return f"{distribution_name()}[menubar]"
 diff --git a/src/claude_swap/menubar.py b/src/claude_swap/menubar.py
-index 92630f58544a7caeb40aafd27394ca81d62814fc..74993a9f7ada7a525f795f701230a0ac3b925355 100644
+index 121011845765c5776e61eab7d74990af70fb0ac4..5c9a6c3188953f72ee8c563ef79fe2bcbd6a0394 100644
 --- a/src/claude_swap/menubar.py
 +++ b/src/claude_swap/menubar.py
-@@ -695,15 +695,18 @@ def framework_build_warning(
+@@ -721,15 +721,18 @@ def framework_build_warning(
  
          install_method = _detect_install_method()
  
@@ -152,7 +152,7 @@ index 92630f58544a7caeb40aafd27394ca81d62814fc..74993a9f7ada7a525f795f701230a0ac
          )
      else:
          remedy = (
-@@ -728,9 +731,11 @@ def run(switcher) -> int:
+@@ -754,9 +757,11 @@ def run(switcher) -> int:
          # guard around ``from claude_swap.menubar import run`` can never see a
          # missing extra — the failure lands here at call time. Raise the
          # error type the CLI already renders cleanly instead of a traceback.
@@ -166,7 +166,7 @@ index 92630f58544a7caeb40aafd27394ca81d62814fc..74993a9f7ada7a525f795f701230a0ac
  
      from claude_swap import app_bundle
 diff --git a/src/claude_swap/update_check.py b/src/claude_swap/update_check.py
-index d66ee37f7e3ebae0c947d93cae0ac4e32ce7eba2..9027e35c475162dd18d8c838f05a607a1fb5d2b7 100644
+index 74dbb237a61bb52023782412a684e86cfa31d285..2f85ee60bb896fe2ed89a112c48f424e6b458278 100644
 --- a/src/claude_swap/update_check.py
 +++ b/src/claude_swap/update_check.py
 @@ -1,4 +1,5 @@

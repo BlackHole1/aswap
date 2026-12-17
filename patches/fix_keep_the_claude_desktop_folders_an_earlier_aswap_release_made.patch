@@ -1,0 +1,329 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kevin Cui <bh@bugs.cc>
+Date: Thu, 17 Dec 2026 00:15:52 -0500
+Subject: fix: keep the Claude Desktop folders an earlier aswap release made
+
+An earlier aswap release opened an account's Claude Desktop window on
+`desktop/<slot>-<email slug>`. `cswap desktop` is now upstream's, which
+names the folder `<email slug>-<hash>`. After the upgrade every account
+would open on a new, empty folder: signed out, its environments and
+worktree registry gone from view, and the folder it had used listed as
+no account's.
+
+An account keeps the folder that release made for as long as no window
+has run on the one upstream names. `switcher._desktop_dir` is where every
+reader asks for the folder (the list, open, `--delete`, `cswap remove`,
+the session sync, the environment sync), so that is where it is looked
+up; `cswap desktop` asked `desktop.profile_dir` directly and now asks
+the same place.
+
+The folder is used where it is and never renamed. It holds files that
+record their own absolute path (the worktree registry, the git data
+under `git-shadow`), session records and other windows' scratch links
+point into it, and a copy the earlier release started still runs with
+that path on its command line, which is how it is found.
+
+It is the folder carrying the account's slot number. A slot that was
+moved or removed and added again has another number, so the one folder
+with this email's slug is taken too, when no other account's email reads
+the same. Two accounts that share an email across organisations are told
+apart by the slot number alone, as they were in that release: swap those
+two slots and each opens the other's folder.
+
+diff --git a/docs/desktop.md b/docs/desktop.md
+index f4e650c611de499b520d0b8b023a351275278b35..dad336e28c1cdb1a708be920ea8914d308a513c6 100644
+--- a/docs/desktop.md
++++ b/docs/desktop.md
+@@ -87,6 +87,8 @@ It is a replacement, not a merge. The target's windows must be closed, and so mu
+ 
+ Each account's window has a folder in `desktop/` under the [backup directory](../README.md#data-locations), named after the account's email. It holds that window's sign-in, its list of conversations and the Claude Code the app downloads for its Code tab, which makes it several hundred megabytes.
+ 
++A window first opened with an earlier aswap release keeps the folder that release made, named after the account's slot number and email (`2-you_example.com`). cswap uses it where it is and never moves it: the app records the folder's own path inside it. `cswap desktop` lists it as that account's window, and it is deleted the same ways.
++
+ The folder is deleted with its account by `cswap remove`, which names it before asking, by `cswap desktop N --delete`, and with everything else by `cswap purge`. All three refuse while the window is open: quit that window first, with `cswap desktop --quit N`. On Windows a closed window still counts as open until you [quit the app](#on-windows). A window you open while `cswap purge` is deleting waits, and is then not started. `cswap swap` and `cswap move` leave the folder with its account.
+ 
+ Opening a window and deleting a folder take turns through one empty lock file, `~/.claude/.cswap-desktop.lock`. `cswap purge` leaves it behind.
+diff --git a/src/claude_swap/cli.py b/src/claude_swap/cli.py
+index 68d3096a4e45801153318062230e3818aeaa2bd4..b6d28871a3f5ab43191ae704441b1d7176c83883 100644
+--- a/src/claude_swap/cli.py
++++ b/src/claude_swap/cli.py
+@@ -1129,7 +1129,7 @@ Examples:
+         from claude_swap.desktop_manager import DesktopManager
+ 
+         account_num, email, org_uuid = switcher.resolve_account(args.account)
+-        folder = desktop.profile_dir(switcher.backup_dir, email, org_uuid)
++        folder = DesktopManager(switcher).data_dir(account_num)
+         label = f"Account-{account_num} ({email})"
+ 
+         if args.delete:
+diff --git a/src/claude_swap/desktop_manager.py b/src/claude_swap/desktop_manager.py
+index 9efa3d3d478b65e798a436649ef1f5c09e73467b..c2e16d938b35f51878535b66d0025fc0be0e2bca 100644
+--- a/src/claude_swap/desktop_manager.py
++++ b/src/claude_swap/desktop_manager.py
+@@ -38,7 +38,7 @@ app.
+ argument its processes carry (``chromium.py``): the main process is asked to
+ quit, and every process of the copy is ended once
+ ``chromium.QUIT_TIMEOUT_S`` has passed. The folder is the one
+-``desktop.profile_dir`` names for the account, so it is the copy
++``switcher._desktop_dir`` names for the account, so it is the copy
+ ``cswap desktop <account>`` started. The normal app carries no such
+ argument: on macOS it is the main process ``stock_copy`` finds, on Windows
+ the parent of the helpers that carry its data folder.
+@@ -141,6 +141,51 @@ def stock_installed() -> bool:
+     )
+ 
+ 
++def legacy_dir(backup_dir: Path, account: dict, accounts: dict) -> Path | None:
++    """The data folder an earlier aswap release made for ``account``, one of
++    the records in ``accounts`` (slot number to record); None without one.
++
++    That release named a folder ``<slot>-<email slug>`` where upstream names
++    it ``<email slug>-<hash>``. The folder holds the window's sign-in, its
++    environments, and files that record their own absolute paths (the
++    worktree registry, the git data under ``git-shadow``), and sessions and
++    other windows' scratch links point into it, so it is used where it is
++    and never moved.
++
++    The folder is the one carrying the account's slot number. A slot that
++    was removed and added again has another number, so the one folder with
++    this email's slug is taken too, when no other account's email reads
++    the same.
++    """
++    from claude_swap.session import slugify_email
++
++    email = account.get("email", "")
++    if not email:
++        return None
++    slug = slugify_email(email)
++    org = account.get("organizationUuid", "") or ""
++    root = desktop.desktop_root(backup_dir)
++
++    def real(path: Path) -> bool:
++        return path.is_dir() and not is_link(path)
++
++    for number, record in accounts.items():
++        same = record is account or (
++            record.get("email", "") == email
++            and (record.get("organizationUuid", "") or "") == org
++        )
++        if same and real(root / f"{number}-{slug}"):
++            return root / f"{number}-{slug}"
++    if sum(slugify_email(r.get("email", "")) == slug for r in accounts.values()) > 1:
++        return None
++    name = re.compile(rf"\d+-{re.escape(slug)}")
++    try:
++        found = [d for d in root.iterdir() if name.fullmatch(d.name) and real(d)]
++    except OSError:
++        return None
++    return found[0] if len(found) == 1 else None
++
++
+ def stock_account_uuid(stock: Path, *, strict: bool = False) -> str | None:
+     """The account the normal app last signed in as, from its
+     ``config.json`` (``lastKnownAccountUuid``, the uuid cswap stores for an
+@@ -296,7 +341,9 @@ class DesktopManager:
+         return [str(number) for number in data.get("sequence", [])]
+ 
+     def data_dir(self, number: str) -> Path:
+-        """The data folder of the account's window (``desktop.profile_dir``)."""
++        """The data folder of the account's window: the one
++        ``desktop.profile_dir`` names, or the one an earlier aswap release
++        made (``legacy_dir``)."""
+         accounts = (self.switcher._get_sequence_data() or {}).get("accounts", {})
+         return self.switcher._desktop_dir(accounts.get(str(number), {}))
+ 
+diff --git a/src/claude_swap/switcher.py b/src/claude_swap/switcher.py
+index 4b4ce1d26e22c9c87abb42afc050aeeab9e643f8..91bd78553fc0ee0702a7ee6747f5e7eb2bcd0c2c 100644
+--- a/src/claude_swap/switcher.py
++++ b/src/claude_swap/switcher.py
+@@ -5775,14 +5775,25 @@ class ClaudeAccountSwitcher:
+ 
+     def _desktop_dir(self, account: dict) -> Path:
+         """The data folder of this account's Claude Desktop window
+-        (``desktop.py``), whether or not one was ever opened."""
++        (``desktop.py``), whether or not one was ever opened.
++
++        An account whose window an earlier aswap release opened keeps the
++        folder that release made (``desktop_manager.legacy_dir``), until a
++        window has run on the one named here.
++        """
+         from claude_swap import desktop
+ 
+-        return desktop.profile_dir(
++        folder = desktop.profile_dir(
+             self.backup_dir,
+             account.get("email", ""),
+             account.get("organizationUuid", "") or "",
+         )
++        if desktop.has_profile(folder):
++            return folder
++        from claude_swap.desktop_manager import legacy_dir
++
++        accounts = (self._get_sequence_data() or {}).get("accounts", {})
++        return legacy_dir(self.backup_dir, account, accounts) or folder
+ 
+     def desktop_removal_note(self, account_num: str) -> str | None:
+         """The sentence a confirmation shows before an account is removed,
+diff --git a/tests/test_desktop_manager.py b/tests/test_desktop_manager.py
+index 4fcbdb34174d5bac24fc88fd528bb8a9971abb70..4bcf19b63227c4ccb1170ed2c8a1ece25fab4d51 100644
+--- a/tests/test_desktop_manager.py
++++ b/tests/test_desktop_manager.py
+@@ -20,7 +20,7 @@ from claude_swap import chromium, cli, desktop, desktop_index
+ from claude_swap import desktop_manager as dm
+ from claude_swap.desktop_manager import DesktopManager
+ from claude_swap.exceptions import SessionError
+-from claude_swap.fsutil import is_link
++from claude_swap.fsutil import is_link, make_dir_link
+ from claude_swap.models import Platform
+ from claude_swap.settings import (
+     load_desktop_settings,
+@@ -1615,6 +1615,149 @@ class TestMenuBar:
+         assert "did not use the folder" in said[0]
+ 
+ 
++class TestLegacyFolders:
++    """A window an earlier aswap release opened keeps the folder that
++    release made, ``<slot>-<email slug>``, used where it is."""
++
++    def _legacy(self, switcher, name="2-account2_example.com"):
++        folder = desktop.desktop_root(switcher.backup_dir) / name
++        folder.mkdir(parents=True)
++        (folder / "config.json").write_text("{}")
++        return folder
++
++    def _named(self, switcher, number="2"):
++        return desktop.profile_dir(
++            switcher.backup_dir, f"account{number}@example.com", ""
++        )
++
++    def test_the_accounts_folder_is_the_one_the_earlier_release_made(
++        self, manager, switcher
++    ):
++        legacy = self._legacy(switcher)
++        assert manager.data_dir("2") == legacy
++        assert manager.data_dir("1") == self._named(switcher, "1")
++
++    def test_an_empty_folder_under_the_new_name_does_not_shadow_it(
++        self, manager, switcher
++    ):
++        legacy = self._legacy(switcher)
++        self._named(switcher).mkdir()
++        assert manager.data_dir("2") == legacy
++
++    def test_a_folder_a_window_ran_on_under_the_new_name_wins(self, manager, switcher):
++        self._legacy(switcher)
++        named = self._named(switcher)
++        named.mkdir()
++        (named / "config.json").write_text("{}")
++        assert manager.data_dir("2") == named
++
++    def test_a_slot_that_got_another_number_keeps_its_folder(self, manager, switcher):
++        legacy = self._legacy(switcher, "7-account2_example.com")
++        assert manager.data_dir("2") == legacy
++
++    def test_two_folders_for_one_email_are_told_apart_by_the_slot_only(
++        self, manager, switcher
++    ):
++        self._legacy(switcher, "7-account2_example.com")
++        self._legacy(switcher, "8-account2_example.com")
++        assert manager.data_dir("2") == self._named(switcher)
++        exact = self._legacy(switcher)
++        assert manager.data_dir("2") == exact
++
++    def test_another_accounts_folder_is_not_taken_for_an_email_that_reads_the_same(
++        self, manager, switcher, sample_sequence_data
++    ):
++        """``a+b@x.co`` and ``a_b@x.co`` share a slug: only the slot number
++        says whose folder it is."""
++        data = sample_sequence_data
++        data["accounts"]["1"]["email"] = "a+b@x.co"
++        data["accounts"]["2"]["email"] = "a_b@x.co"
++        switcher._write_json(switcher.sequence_file, data)
++        legacy = self._legacy(switcher, "1-a_b_x.co")
++        assert manager.data_dir("1") == legacy
++        assert manager.data_dir("2") == desktop.profile_dir(
++            switcher.backup_dir, "a_b@x.co", ""
++        )
++
++    def test_a_link_under_the_old_name_is_not_a_folder(self, manager, switcher, tmp_path):
++        root = desktop.desktop_root(switcher.backup_dir)
++        root.mkdir(parents=True)
++        (tmp_path / "elsewhere").mkdir()
++        make_dir_link(tmp_path / "elsewhere", root / "2-account2_example.com")
++        assert manager.data_dir("2") == self._named(switcher)
++
++    def test_the_list_shows_it_as_the_accounts_window_and_not_a_stray(
++        self, manager, switcher, stock
++    ):
++        legacy = self._legacy(switcher)
++        rows, strays = switcher.desktop_windows()
++        assert strays == []
++        row = {r["number"]: r for r in rows}["2"]
++        assert (row["folder"], row["used"], row["open"]) == (legacy, True, False)
++
++    def test_a_copy_the_earlier_release_started_reads_as_its_open_window(
++        self, manager, switcher, stock, monkeypatch
++    ):
++        legacy = self._legacy(switcher)
++        monkeypatch.setattr(
++            desktop, "_process_list",
++            lambda: [(7, f"{APP} --user-data-dir={legacy}")],
++        )
++        rows, _ = switcher.desktop_windows()
++        assert {r["number"]: r["open"] for r in rows} == {"1": False, "2": True}
++        assert manager.window_pid(legacy) == 7
++
++    def test_opening_starts_on_it_and_it_is_no_first_use(
++        self, manager, switcher, stock, monkeypatch
++    ):
++        legacy = self._legacy(switcher)
++        started = []
++        monkeypatch.setattr(desktop, "_start", lambda profile: started.append(profile))
++        monkeypatch.setattr(desktop, "_wait_for", lambda check, *a, **kw: [7])
++        with patch.object(manager, "sync_shared_state") as shared:
++            result = manager.open_window("2")
++        assert started == [legacy]
++        assert (result.started, result.first_use) == (True, False)
++        assert shared.call_args.args == (legacy, "2")
++        assert not self._named(switcher).exists()
++
++    def test_delete_removes_it(self, manager, switcher, stock, monkeypatch, capsys):
++        legacy = self._legacy(switcher)
++        monkeypatch.setattr("builtins.input", lambda _prompt: "y")
++        cli._desktop_command(["2", "--delete"])
++        assert not legacy.exists()
++        assert str(legacy) in _plain(capsys.readouterr().out)
++
++    def test_removing_the_account_names_and_removes_it(
++        self, manager, switcher, stock
++    ):
++        legacy = self._legacy(switcher)
++        assert "Claude Desktop folder" in switcher.desktop_removal_note("2")
++        record = switcher._get_sequence_data()["accounts"]["2"]
++        assert switcher._desktop_dir(record) == legacy
++        assert desktop.remove_profile(switcher._desktop_dir(record)) is True
++        assert not legacy.exists()
++
++    def test_the_session_sync_and_the_environments_see_it(
++        self, manager, switcher, stock
++    ):
++        from claude_swap import desktop_envs
++
++        legacy = self._legacy(switcher)
++        stock.mkdir(parents=True)
++        seen = []
++        with patch.object(
++            desktop_index, "sync_worktrees",
++            side_effect=lambda files, leased: seen.extend(f.path.parent for f in files) or 0,
++        ), patch.object(desktop_index, "sync_notes", return_value=0):
++            manager.sync_session_index()
++        assert seen == [stock, legacy]
++        database = desktop_envs.leveldb_dir(legacy)
++        database.mkdir(parents=True)
++        (database / "CURRENT").write_text("MANIFEST-000001\n")
++        assert [h.data_dir for h in desktop_envs.account_homes(manager, "2")] == [legacy]
++
++
+ class TestSettings:
+     def test_share_sessions_round_trip(self, tmp_path):
+         assert load_desktop_settings(tmp_path).share_sessions is True

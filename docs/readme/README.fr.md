@@ -44,7 +44,7 @@ Pour mettre à jour, lancez `aswap upgrade`. La commande appelle `uv tool upgrad
 
 ### Une fenêtre Claude Desktop par compte
 
-Claude Desktop ne garde qu'une connexion à la fois. `cswap desktop 2` ouvre le compte 2 dans sa propre fenêtre, avec sa propre connexion, et `cswap desktop --all` ouvre tous les comptes. Le compte auquel Claude Desktop lui-même est connecté utilise cette application comme fenêtre ; sous Windows, si l'installation par utilisateur et le paquet MSIX sont tous deux présents, cette application est l'installation par utilisateur. L'onglet Code de chaque fenêtre affiche les mêmes sessions locales, mais pas en direct : cswap les copie entre les fenêtres à l'ouverture d'une fenêtre et à chaque actualisation de la barre des menus, et une fenêtre déjà ouverte affiche les copies après `cswap desktop --restart 2`. L'approche s'inspire de [guise](https://github.com/siddhjagani/guise).
+Claude Desktop ne garde qu'une connexion à la fois. `cswap desktop 2` ouvre le compte 2 dans sa propre fenêtre, avec sa propre connexion ; cette commande vient de la version amont. aswap y ajoute ceci : `cswap desktop --all` ouvre tous les comptes, `--quit` et `--restart` ferment et redémarrent les fenêtres, et la barre des menus les affiche. Le compte auquel Claude Desktop lui-même est connecté utilise cette application comme fenêtre ; sous Windows, si l'installation par utilisateur et le paquet MSIX sont tous deux présents, cette application est l'installation par utilisateur. L'onglet Code de chaque fenêtre affiche les mêmes sessions locales, mais pas en direct : cswap les copie entre les fenêtres à l'ouverture d'une fenêtre et à chaque actualisation de la barre des menus, et une fenêtre déjà ouverte affiche les copies après `cswap desktop --restart 2`. L'approche s'inspire de [guise](https://github.com/siddhjagani/guise).
 
 <img src="../images/cswap-desktop.png" alt="cswap desktop --all opening one Claude Desktop window per account, then cswap desktop listing both as open" width="820">
 
@@ -62,23 +62,29 @@ Claude in Chrome utilise la connexion claude.ai du navigateur, et non le compte 
 
 ### Corrections de bugs
 
-- **Configuration de compte obsolète.** Si `~/.claude.json` désigne encore le compte B alors que le trousseau contient le jeton du compte A, la version amont redemande une connexion au compte A et cesse d'actualiser le compte B. aswap suit le compte auquel appartient le jeton actif.
 - **Version et mise à jour.** `--version`, la vérification des mises à jour et `upgrade` sont codés en dur sur le paquet `claude-swap`. aswap utilise le paquet à partir duquel il a été installé.
 - **Ancien réglage de l'historique.** Les anciennes versions d'aswap enregistraient le choix d'un historique par compte dans `session.shareHistory`. La version amont ne lit que `run.shareHistory` et partage l'historique par défaut. Ce choix serait donc perdu et les historiques fusionnés. aswap respecte toujours l'ancienne clé.
+- **Anciens dossiers Desktop.** Les anciennes versions d'aswap conservaient la fenêtre Desktop de chaque compte dans un dossier nommé d'après son numéro d'emplacement et son adresse e-mail. La version amont nomme ce dossier autrement. Chaque fenêtre s'ouvrirait donc déconnectée, sans ses environnements. aswap continue d'utiliser le dossier déjà présent.
 
 ## Construction
 
 `upstream.json` fixe un commit amont. `bun run setup` clone ce commit tel quel dans `cswap/`, puis applique avec `git am` chaque patch de `patches/`, dans l'ordre indiqué par [patches/.patches](../../patches/.patches). Cette organisation reprend [celle qu'utilise Electron pour ses patchs Chromium et Node](https://github.com/electron/electron/tree/main/patches). Chaque diff reste court et lisible, et passer à une version amont plus récente revient à rebaser la série.
 
-| Patch                                                                                                                                         | Changement                                   |
-| --------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------- |
-| [Suivre le propriétaire de l'identifiant actif](../../patches/fix_follow_the_live_credentials_owner_when_the_config_names_another_slot.patch) | Correctif : configuration de compte obsolète |
-| [Suivre la distribution installée](../../patches/feat_report_check_and_upgrade_the_distribution_this_install_came_from.patch)                 | Correctif : version et mise à jour           |
-| [Actualiser la consommation à la demande](../../patches/feat_add_a_refresh_command_that_fetches_usage_now_one_account_at_a_time.patch)        | Fonctionnalité : `cswap refresh`             |
-| [Ouvrir Claude Desktop par compte](../../patches/feat_open_claude_desktop_as_a_stored_account_one_window_per_account.patch)                   | Fonctionnalité : `cswap desktop`             |
-| [Ouvrir Chrome par compte](../../patches/feat_open_chrome_as_a_stored_account_so_claude_in_chrome_follows_it.patch)                           | Fonctionnalité : `cswap chrome`              |
-| [Conserver l'ancien choix de partage de l'historique](../../patches/fix_keep_the_share_history_choice_an_earlier_aswap_release_stored.patch)  | Correctif : ancien réglage de l'historique   |
-| [Synchroniser les environnements de Claude Desktop](../../patches/feat_sync_claude_desktop_environments_from_one_account_to_another.patch)    | Fonctionnalité : `cswap desktop --sync-envs` |
+| Patch                                                                                                                                                                          | Changement                                                    |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------- |
+| [Suivre la distribution installée](../../patches/feat_report_check_and_upgrade_the_distribution_this_install_came_from.patch)                                                  | Correctif : version et mise à jour                            |
+| [Actualiser la consommation à la demande](../../patches/feat_add_a_refresh_command_that_fetches_usage_now_one_account_at_a_time.patch)                                         | Fonctionnalité : `cswap refresh`                              |
+| [Conserver l'ancien choix de partage de l'historique](../../patches/fix_keep_the_share_history_choice_an_earlier_aswap_release_stored.patch)                                   | Correctif : ancien réglage de l'historique                    |
+| [Ouvrir Chrome par compte](../../patches/feat_open_chrome_as_a_stored_account_so_claude_in_chrome_follows_it.patch)                                                            | Fonctionnalité : `cswap chrome`                               |
+| [Ouvrir plusieurs fenêtres Desktop, les fermer et les redémarrer](../../patches/feat_open_several_accounts_claude_desktop_windows_close_and_restart_them.patch)                | Fonctionnalité : `cswap desktop --all`, `--quit`, `--restart` |
+| [Partager les sessions de l'onglet Code avec chaque fenêtre](../../patches/feat_share_the_normal_apps_code_tab_sessions_with_each_accounts_desktop_window.patch)               | Fonctionnalité : `desktop.shareSessions`                      |
+| [Afficher les mêmes sessions dans chaque fenêtre](../../patches/fix_list_the_same_code_tab_sessions_in_every_accounts_desktop_window.patch)                                    | Correctif : sessions de l'onglet Code                         |
+| [Conserver les worktrees et les notes des sessions annexes entre les fenêtres](../../patches/fix_keep_a_sessions_worktree_and_side_session_notes_across_account_windows.patch) | Correctif : sessions de l'onglet Code                         |
+| [Synchroniser les environnements de Claude Desktop](../../patches/feat_sync_claude_desktop_environments_from_one_account_to_another.patch)                                     | Fonctionnalité : `cswap desktop --sync-envs`                  |
+| [Ouvrir l'application normale comme fenêtre de son compte](../../patches/fix_open_the_stock_app_as_the_window_of_the_account_signed_in_there.patch)                            | Correctif : compte connecté dans l'application                |
+| [Ouvrir le paquet MSIX sous Windows](../../patches/feat_open_the_msix_package_of_claude_desktop_on_windows.patch)                                                              | Fonctionnalité : paquet MSIX                                  |
+| [Ouvrir les fenêtres Desktop depuis la barre des menus](../../patches/feat_open_each_accounts_claude_desktop_window_from_a_compact_menu_bar.patch)                             | Fonctionnalité : barre des menus                              |
+| [Conserver les anciens dossiers Desktop](../../patches/fix_keep_the_claude_desktop_folders_an_earlier_aswap_release_made.patch)                                                | Correctif : anciens dossiers Desktop                          |
 
 Chaque patch est un commit unique, dont le message explique le problème amont. Pour compiler depuis les sources ou travailler sur les patchs, consultez [CONTRIBUTING.md](../../CONTRIBUTING.md).
 

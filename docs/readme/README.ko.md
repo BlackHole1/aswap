@@ -44,7 +44,7 @@ aswap unlink  # 런처 제거
 
 ### 계정별 Claude Desktop 창
 
-Claude Desktop은 한 번에 하나의 로그인만 유지합니다. `cswap desktop 2`는 계정 2를 자체 로그인을 가진 별도 창으로 열고, `cswap desktop --all`은 모든 계정을 엽니다. Claude Desktop 자체가 로그인한 계정은 그 앱을 자신의 창으로 사용합니다. Windows에 사용자별 설치와 MSIX 패키지가 모두 있으면 그 앱은 사용자별 설치입니다. 각 창의 Code 탭에는 같은 로컬 세션이 표시되지만 실시간은 아닙니다. cswap은 창을 열 때와 메뉴 막대를 새로 고칠 때마다 세션을 창 사이에 복사하며, 이미 열려 있는 창에는 `cswap desktop --restart 2` 후에 표시됩니다. 이 방식은 [guise](https://github.com/siddhjagani/guise)를 따릅니다.
+Claude Desktop은 한 번에 하나의 로그인만 유지합니다. `cswap desktop 2`는 계정 2를 자체 로그인을 가진 별도 창으로 엽니다. 이 명령은 업스트림의 것입니다. aswap은 여기에 다음을 더합니다. `cswap desktop --all`은 모든 계정을 열고, `--quit`와 `--restart`는 창을 닫거나 다시 시작하며, 메뉴 막대에도 창이 나열됩니다. Claude Desktop 자체가 로그인한 계정은 그 앱을 자신의 창으로 사용합니다. Windows에 사용자별 설치와 MSIX 패키지가 모두 있으면 그 앱은 사용자별 설치입니다. 각 창의 Code 탭에는 같은 로컬 세션이 표시되지만 실시간은 아닙니다. cswap은 창을 열 때와 메뉴 막대를 새로 고칠 때마다 세션을 창 사이에 복사하며, 이미 열려 있는 창에는 `cswap desktop --restart 2` 후에 표시됩니다. 이 방식은 [guise](https://github.com/siddhjagani/guise)를 따릅니다.
 
 <img src="../images/cswap-desktop.png" alt="cswap desktop --all opening one Claude Desktop window per account, then cswap desktop listing both as open" width="820">
 
@@ -62,23 +62,29 @@ Claude in Chrome은 `cswap switch`로 선택한 계정이 아니라 브라우저
 
 ### 버그 수정
 
-- **오래된 계정 설정.** `~/.claude.json`이 여전히 계정 B를 가리키는데 키체인에는 계정 A의 토큰이 있으면, 업스트림은 A에 다시 로그인하라고 요청하고 B의 갱신을 멈춥니다. aswap은 현재 사용 중인 토큰을 소유한 계정을 따릅니다.
 - **버전과 업그레이드.** `--version`, 업데이트 확인, `upgrade`는 `claude-swap` 패키지에 하드코딩되어 있습니다. aswap은 자신이 설치된 패키지를 사용합니다.
 - **이전 기록 설정.** 이전 aswap 릴리스는 계정별로 기록을 따로 두는 선택을 `session.shareHistory`에 저장했습니다. 업스트림은 `run.shareHistory`만 읽고 기본적으로 기록을 공유하므로, 이 선택이 무시되어 기록이 합쳐집니다. aswap은 이전 키도 계속 따릅니다.
+- **이전 Desktop 폴더.** 이전 aswap 릴리스는 각 계정의 Desktop 창 데이터를 슬롯 번호와 이메일로 이름 붙인 폴더에 보관했습니다. 업스트림은 폴더 이름을 다르게 짓기 때문에, 모든 창이 로그아웃된 상태로 열리고 기존 환경도 보이지 않게 됩니다. aswap은 이미 있는 폴더를 계속 사용합니다.
 
 ## 빌드 방식
 
 `upstream.json`은 업스트림 커밋 하나를 고정합니다. `bun run setup`은 해당 커밋을 수정 없이 `cswap/`에 클론한 뒤, `patches/`의 모든 패치를 [patches/.patches](../../patches/.patches)에 나열된 순서대로 `git am`으로 적용합니다. 이는 [Electron이 Chromium과 Node 패치에 사용하는 구조](https://github.com/electron/electron/tree/main/patches)를 따릅니다. 각 diff는 작고 읽기 쉽게 유지되며, 새 업스트림으로 옮기는 작업은 패치 시리즈를 리베이스하는 것으로 끝납니다.
 
-| 패치                                                                                                                           | 변경 내용                         |
-| ------------------------------------------------------------------------------------------------------------------------------ | --------------------------------- |
-| [현재 자격 증명의 소유자 따르기](../../patches/fix_follow_the_live_credentials_owner_when_the_config_names_another_slot.patch) | 수정: 오래된 계정 설정            |
-| [설치된 배포 패키지 따르기](../../patches/feat_report_check_and_upgrade_the_distribution_this_install_came_from.patch)         | 수정: 버전과 업그레이드           |
-| [필요할 때 사용량 새로고침](../../patches/feat_add_a_refresh_command_that_fetches_usage_now_one_account_at_a_time.patch)       | 기능: `cswap refresh`             |
-| [계정별 Claude Desktop 열기](../../patches/feat_open_claude_desktop_as_a_stored_account_one_window_per_account.patch)          | 기능: `cswap desktop`             |
-| [계정별 Chrome 열기](../../patches/feat_open_chrome_as_a_stored_account_so_claude_in_chrome_follows_it.patch)                  | 기능: `cswap chrome`              |
-| [이전 기록 공유 선택 유지하기](../../patches/fix_keep_the_share_history_choice_an_earlier_aswap_release_stored.patch)          | 수정: 이전 기록 설정              |
-| [Claude Desktop 환경 동기화](../../patches/feat_sync_claude_desktop_environments_from_one_account_to_another.patch)            | 기능: `cswap desktop --sync-envs` |
+| 패치                                                                                                                                               | 변경 내용                                          |
+| -------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| [설치된 배포 패키지 따르기](../../patches/feat_report_check_and_upgrade_the_distribution_this_install_came_from.patch)                             | 수정: 버전과 업그레이드                            |
+| [필요할 때 사용량 새로고침](../../patches/feat_add_a_refresh_command_that_fetches_usage_now_one_account_at_a_time.patch)                           | 기능: `cswap refresh`                              |
+| [이전 기록 공유 선택 유지하기](../../patches/fix_keep_the_share_history_choice_an_earlier_aswap_release_stored.patch)                              | 수정: 이전 기록 설정                               |
+| [계정별 Chrome 열기](../../patches/feat_open_chrome_as_a_stored_account_so_claude_in_chrome_follows_it.patch)                                      | 기능: `cswap chrome`                               |
+| [여러 Desktop 창 열기, 닫기, 다시 시작하기](../../patches/feat_open_several_accounts_claude_desktop_windows_close_and_restart_them.patch)          | 기능: `cswap desktop --all`, `--quit`, `--restart` |
+| [Code 탭 세션을 각 창과 공유하기](../../patches/feat_share_the_normal_apps_code_tab_sessions_with_each_accounts_desktop_window.patch)              | 기능: `desktop.shareSessions`                      |
+| [모든 창에 같은 세션 표시하기](../../patches/fix_list_the_same_code_tab_sessions_in_every_accounts_desktop_window.patch)                           | 수정: Code 탭 세션                                 |
+| [worktree와 사이드 세션 메모를 창 사이에 유지하기](../../patches/fix_keep_a_sessions_worktree_and_side_session_notes_across_account_windows.patch) | 수정: Code 탭 세션                                 |
+| [Claude Desktop 환경 동기화](../../patches/feat_sync_claude_desktop_environments_from_one_account_to_another.patch)                                | 기능: `cswap desktop --sync-envs`                  |
+| [일반 앱을 해당 계정의 창으로 열기](../../patches/fix_open_the_stock_app_as_the_window_of_the_account_signed_in_there.patch)                       | 수정: 앱에 로그인한 계정                           |
+| [Windows에서 MSIX 패키지 열기](../../patches/feat_open_the_msix_package_of_claude_desktop_on_windows.patch)                                        | 기능: MSIX 패키지                                  |
+| [메뉴 막대에서 Desktop 창 열기](../../patches/feat_open_each_accounts_claude_desktop_window_from_a_compact_menu_bar.patch)                         | 기능: 메뉴 막대                                    |
+| [이전 Desktop 폴더 유지하기](../../patches/fix_keep_the_claude_desktop_folders_an_earlier_aswap_release_made.patch)                                | 수정: 이전 Desktop 폴더                            |
 
 각 패치는 단일 커밋이며, 커밋 메시지에 업스트림의 문제가 설명되어 있습니다. 소스에서 빌드하거나 패치 작업을 하려면 [CONTRIBUTING.md](../../CONTRIBUTING.md)를 참고하세요.
 

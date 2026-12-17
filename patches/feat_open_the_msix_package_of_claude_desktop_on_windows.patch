@@ -3,527 +3,296 @@ From: Kevin Cui <bh@bugs.cc>
 Date: Mon, 7 Dec 2026 02:39:52 -0500
 Subject: feat: open the MSIX package of Claude Desktop on Windows
 
-cswap desktop knew one Windows install, the per-user launcher in
-%LOCALAPPDATA%\AnthropicClaude with its profile in %APPDATA%\Claude. With
-the MSIX package it stopped at "Claude Desktop not found".
+cswap desktop knows one Windows install, the per-user launcher in
+%LOCALAPPDATA%\AnthropicClaude with its data in %APPDATA%\Claude. With
+the MSIX package it stops at "no launcher" and says the package is not
+supported because it was not tried.
 
 The package sits in a folder named after its version and is started
 through its execution alias, %LOCALAPPDATA%\Microsoft\WindowsApps\
-claude-desktop.exe, which is now the second place the app is looked for.
-Its data folder, %LOCALAPPDATA%\Claude-Data\claude_pzs8sxrjxfjjc, is the
-stock profile when the alias is there and the per-user launcher is not,
-so the account signed in to the package's app has that app as its window
-and a profile an earlier install left in %APPDATA% is not taken for it.
+claude-desktop.exe, which is now what starts the app where the per-user
+launcher is missing. Its data folder, %LOCALAPPDATA%\Claude-Data\
+claude_pzs8sxrjxfjjc, is the stock app's when the alias is there and the
+per-user launcher is not, so the account signed in to the package's app
+has that app as its window, the Code tab state is shared from there, and
+what an earlier install left in %APPDATA% is not taken for it.
 
-A window's helpers write --user-data-dir="<dir>", quote after the equals
-sign, and the Windows process query matched only the form without it: 2
-of the 7 processes of a window, the main one and the crash handler. It
-now takes the three forms a process writes, each ending where the
-directory does, so a longer directory with a space after the same prefix
-is not this one. The query for the stock app shares the pattern.
+Finding a copy is upstream's lock file check, which is the same for both
+installs. Closing one reads the process list, where a window's helpers
+write --user-data-dir="<dir>", quote after the equals sign; the three
+forms a process writes are matched in chromium.py.
 
-An install that named the package in desktop.appPath shared its accounts'
-state from %APPDATA%\Claude. The links move to the package's folder on
-the next open; what the old folder holds is not merged, other windows may
-still be linked to it, and it is named when a link leaves it.
-
-Measured with Claude Desktop 18.35363.2 on Windows 11 build 26300: a copy
+Measured with Claude Desktop 18.35363.2 on Windows 11 build 26300 by the
+earlier form of this patch, which started the alias the same way: a copy
 started through the alias with --user-data-dir runs on that folder beside
-the copy on the stock profile, and listing, opening, opening again,
-restarting and closing an account's window work, on a profile path with a
+the copy on the stock data folder, and listing, opening, opening again,
+restarting and closing an account's window work, on a folder path with a
 space too. Closing takes the forced round: taskkill without /F leaves the
-app running.
+app running. Not run again on upstream's start path, which adds the
+login environment and the detached start.
 
-diff --git a/src/claude_swap/cli.py b/src/claude_swap/cli.py
-index 88453a970c9d8a24a7b802a6387e1c31688570e3..52f1d8980301e18bef1cac61b1a00d4561d1a88d 100644
---- a/src/claude_swap/cli.py
-+++ b/src/claude_swap/cli.py
-@@ -461,9 +461,9 @@ def _desktop_command(argv: list[str]) -> None:
-             "shows a sign-in: sign in to that account once, and it stays "
-             "signed in. Several accounts can be open at once. The account "
-             "the stock app is signed in as has that app as its window, which "
--            "opens, restarts and closes like the others; on Windows that "
--            "takes the app's per-user install, and with the MSIX package it "
--            "gets a window of its own instead. The Code tab's "
-+            "opens, restarts and closes like the others; on Windows that is "
-+            "the per-user install or, without one, the MSIX package. The "
-+            "Code tab's "
-             "local sessions are shared with the stock profile and between "
-             "accounts (setting desktop.shareSessions). "
-             "--sync-envs replaces an "
+diff --git a/docs/desktop.md b/docs/desktop.md
+index 69e94854a7ebd95be2181a3c41b3ce462fb98ace..f4e650c611de499b520d0b8b023a351275278b35 100644
+--- a/docs/desktop.md
++++ b/docs/desktop.md
+@@ -1,6 +1,6 @@
+ # Claude Desktop: how `cswap desktop` works
+ 
+-Reference for `cswap desktop`. It is experimental and works on macOS and Windows. On Windows it needs the app installed per user: see [On Windows](#on-windows).
++Reference for `cswap desktop`. It is experimental and works on macOS and Windows. On Windows it works with the app installed per user or as the MSIX package: see [On Windows](#on-windows).
+ 
+ ## What it does
+ 
+@@ -47,7 +47,9 @@ On Windows the app did not quit when asked, so there it is ended after the 5 sec
+ 
+ ## On Windows
+ 
+-cswap starts the app through the launcher of its per-user install, `%LOCALAPPDATA%\AnthropicClaude\claude.exe`. Without that file `cswap desktop` says so and starts nothing. The MSIX package of the app is not supported: it was not tried.
++cswap starts the app through the launcher of its per-user install, `%LOCALAPPDATA%\AnthropicClaude\claude.exe`. Without that file it starts the MSIX package of the app through its alias, `%LOCALAPPDATA%\Microsoft\WindowsApps\claude-desktop.exe`. With neither, `cswap desktop` says so and starts nothing.
++
++The two installs keep the normal app's data in different folders: `%APPDATA%\Claude` for the per-user install and `%LOCALAPPDATA%\Claude-Data\claude_pzs8sxrjxfjjc` for the package. cswap takes the folder of the install it starts, so with only the package installed, what an earlier per-user install left in `%APPDATA%\Claude` is not your normal app.
+ 
+ Closing a window does not quit the app. It keeps running, `cswap desktop` lists the window as open, and `cswap desktop 2` shows it again. To quit, choose **File**, then **Exit**, in the menu at the top left of that window, or run `cswap desktop --quit 2`.
+ 
+@@ -92,7 +94,6 @@ Opening a window and deleting a folder take turns through one empty lock file, `
+ ## Not covered
+ 
+ - Linux.
+-- The MSIX package of the app on Windows.
+ - On Windows, the Code tab of a window and what the windows share.
+ - How the app's updater behaves while several copies run. All windows are the one installed app.
+ - Sign-in with Google or SSO in a window. Only the email sign-in was tried.
 diff --git a/src/claude_swap/desktop.py b/src/claude_swap/desktop.py
-index 4b855351036781d56f9992bc8004c39210479085..0b61d1434ef7b363ff25b6ab1893e65d372f5525 100644
+index a990f85cd7ce1cfc6f3f1e984ef6ec344c82a654..3fcc7cf3cdf3696fd00b0bb7d1c2acbec1e9245f 100644
 --- a/src/claude_swap/desktop.py
 +++ b/src/claude_swap/desktop.py
-@@ -72,6 +72,11 @@ QUIT_TIMEOUT_S = 5.0
- LOCK_FILE = "lockfile"
- # Where a profile waits between its old slot's name and its new one.
- RELOCATING_SUFFIX = ".relocating"
-+# The MSIX package of Claude Desktop on Windows, under %LOCALAPPDATA%: the
-+# alias Windows keeps for its executable, and its data folder, named after
-+# the package family (``Claude_pzs8sxrjxfjjc``) in lower case.
-+MSIX_ALIAS = Path("Microsoft", "WindowsApps", "claude-desktop.exe")
-+MSIX_DATA_DIR = Path("Claude-Data", "claude_pzs8sxrjxfjjc")
+@@ -31,8 +31,9 @@ Anthropic does not document for this app. Measured on Claude Desktop
+   file holds the app's sign-in, which is never read.
+ 
+ Measured on the same version on Windows 11, installed per user in
+-``%LOCALAPPDATA%\\AnthropicClaude``. The MSIX package was not measured, and
+-nothing is started where the per-user launcher is missing:
++``%LOCALAPPDATA%\\AnthropicClaude``. Where that launcher is missing the MSIX
++package is started instead, through its execution alias
++(:func:`_windows_launcher`); nothing is started with neither:
+ 
+ - ``claude.exe`` in the install folder is a launcher. It starts the current
+   version's ``claude.exe`` with its own arguments and environment and was
+@@ -121,6 +122,10 @@ _ACTIVATE_SCRIPT = (
+ # file a running copy holds open in its data folder.
+ _WINDOWS_LAUNCHER = ("AnthropicClaude", "claude.exe")
+ _WINDOWS_LAUNCHER_HINT = "%LOCALAPPDATA%\\AnthropicClaude\\claude.exe"
++# The MSIX package of the app: its execution alias and its data folder, both
++# under %LOCALAPPDATA%. The folder carries the package family's publisher id.
++_WINDOWS_MSIX_ALIAS = ("Microsoft", "WindowsApps", "claude-desktop.exe")
++_WINDOWS_MSIX_DATA = ("Claude-Data", "claude_pzs8sxrjxfjjc")
+ _LOCK_FILE = "lockfile"
+ _WINDOWS_QUIT_HINT = (
+     " Closing a window does not quit the app there: choose Exit in the File "
+@@ -503,9 +508,34 @@ def _spawn_detached(argv: list[str], env: dict[str, str]) -> None:
+     )
  
  
- def desktop_dir_for(backup_dir: Path, account_num: str, email: str) -> Path:
-@@ -84,16 +89,36 @@ def desktop_dir_for(backup_dir: Path, account_num: str, email: str) -> Path:
-     return backup_dir / DESKTOP_DIRNAME / f"{account_num}-{slugify_email(email)}"
- 
- 
-+def _windows_local() -> Path:
-+    local = os.environ.get("LOCALAPPDATA")
-+    return Path(local) if local else Path.home() / "AppData" / "Local"
++def _windows_launcher(local: str) -> Path | None:
++    """What starts the app on Windows, under the ``%LOCALAPPDATA%`` given:
++    the per-user install's launcher, else the MSIX package's execution
++    alias; None with neither.
 +
-+
-+def _windows_per_user_app() -> Path:
-+    return _windows_local() / "AnthropicClaude" / "claude.exe"
-+
-+
- def default_app_candidates(platform: Platform | None = None) -> list[Path]:
--    """Where a stock Claude Desktop install lives, most likely first."""
-+    """Where a stock Claude Desktop install lives, most likely first.
-+
-+    Windows has two installs: the per-user one, with its launcher in
-+    ``%LOCALAPPDATA%\\AnthropicClaude``, and the MSIX package. The package
-+    sits in ``C:\\Program Files\\WindowsApps`` under a name that carries its
-+    version, so it is started through its execution alias,
++    The package sits in ``C:\\Program Files\\WindowsApps`` under a name that
++    carries its version, so it is started through the alias,
 +    ``claude-desktop.exe``. The alias is a reparse point of no size that
 +    ``Path.exists`` sees, and starting it hands its arguments to the app,
 +    whose main process then shows the alias and those arguments as its
 +    command line. Started with ``--user-data-dir`` it runs on that folder
-+    beside the copy on the stock profile, and a second start on a folder
-+    that is in use exits and leaves the first running (Claude Desktop
-+    18.35363.2 on Windows 11 build 26300, Python 3.13).
++    beside the copy on the package's own data folder, and a second start on
++    a folder that is in use exits and leaves the first running (Claude
++    Desktop 18.35363.2 on Windows 11 build 26300, Python 3.13).
 +    """
-     platform = platform or Platform.detect()
-     home = Path.home()
-     if platform == Platform.MACOS:
-         return [Path("/Applications/Claude.app"), home / "Applications" / "Claude.app"]
-     if platform == Platform.WINDOWS:
--        local = os.environ.get("LOCALAPPDATA")
--        base = Path(local) if local else home / "AppData" / "Local"
--        return [base / "AnthropicClaude" / "claude.exe"]
-+        return [_windows_per_user_app(), _windows_local() / MSIX_ALIAS]
-     return []
- 
- 
-@@ -132,12 +157,26 @@ def find_app(configured: str | None, platform: Platform | None = None) -> Path:
- 
- def default_user_data_dir(platform: Platform | None = None) -> Path:
-     """The profile the stock app uses when no ``--user-data-dir`` is given
--    (Electron's ``app.getPath("userData")`` for ``Claude``)."""
-+    (Electron's ``app.getPath("userData")`` for ``Claude``).
-+
-+    On Windows that depends on the install ``default_app_candidates`` finds.
-+    The per-user one keeps it in ``%APPDATA%\\Claude``. The MSIX package
-+    keeps it in ``%LOCALAPPDATA%\\Claude-Data\\claude_pzs8sxrjxfjjc`` and
-+    leaves ``%APPDATA%\\Claude`` alone, where an earlier install may have
-+    left a profile that nothing opens any more, so the package's folder is
-+    the answer when its alias is there and the per-user launcher is not
-+    (Claude Desktop 18.35363.2 on Windows 11 build 26300; the folder the
-+    package uses on a Windows that keeps its data inside the package was
-+    not seen).
-+    """
-     platform = platform or Platform.detect()
-     home = Path.home()
-     if platform == Platform.MACOS:
-         return home / "Library" / "Application Support" / "Claude"
-     if platform == Platform.WINDOWS:
-+        local = _windows_local()
-+        if (local / MSIX_ALIAS).exists() and not _windows_per_user_app().exists():
-+            return local / MSIX_DATA_DIR
-         appdata = os.environ.get("APPDATA")
-         base = Path(appdata) if appdata else home / "AppData" / "Roaming"
-         return base / "Claude"
-@@ -297,9 +336,8 @@ def windows_stock_pids(profile: Path) -> list[int]:
-     counts only as a ``claude.exe`` with no ``--type=``: the PID a helper
-     names may by now be another program's.
-     """
--    literal = str(profile).replace("'", "''")
-     script = (
--        f"$p = '{USER_DATA_FLAG}=\\x22?' + [regex]::Escape('{literal}') + '(\\s|\\x22|$)'; "
-+        _windows_dir_pattern(profile) +
-         "$all = @(Get-CimInstance Win32_Process); "
-         "$kids = @($all | Where-Object { $_.ProcessId -ne $PID "
-         "-and $_.CommandLine -ne $null -and $_.CommandLine -imatch $p }); "
-@@ -322,6 +360,30 @@ def _user_data_arg(data_dir: Path) -> str:
-     return f"{USER_DATA_FLAG}={data_dir}"
- 
- 
-+def _windows_dir_pattern(directory: Path) -> str:
-+    """PowerShell that sets ``$p`` to the regex finding a command line
-+    whose ``--user-data-dir`` is exactly ``directory``.
-+
-+    A process carries the directory in one of three forms: the bare
-+    argument ``--user-data-dir=<dir>``, which ends at whitespace or the end
-+    of the line; the argument quoted whole, ``"--user-data-dir=<dir>"``,
-+    as Windows writes one that holds a space; and ``--user-data-dir="<dir>"``,
-+    which every helper but the crash handler writes, space or not (Claude
-+    Desktop 18.35363.2, the MSIX package). A quoted form ends at its
-+    quote, and the bare one does not start inside a quoted argument, so
-+    ``2-a`` matches neither ``2-ab`` nor ``2-a b``. The quote is ``\\x22``
-+    in the regex: a literal ``"`` would have to survive the trip through
-+    ``powershell.exe``'s own argument parsing.
-+    """
-+    literal = str(directory).replace("'", "''")
-+    flag = USER_DATA_FLAG
-+    return (
-+        f"$d = [regex]::Escape('{literal}'); "
-+        f"$p = '(^|\\s){flag}=' + $d + '(\\s|$)|\\x22{flag}=' + $d + '\\x22|"
-+        f"{flag}=\\x22' + $d + '\\x22'; "
-+    )
++    if not local:
++        return None
++    per_user = Path(local, *_WINDOWS_LAUNCHER)
++    if per_user.is_file():
++        return per_user
++    alias = Path(local, *_WINDOWS_MSIX_ALIAS)
++    return alias if alias.exists() else None
 +
 +
- def launch(app: Path, data_dir: Path | None, platform: Platform | None = None) -> None:
-     """Start a new Claude Desktop instance bound to ``data_dir``, or to the
-     stock profile when it is None, detached.
-@@ -389,6 +451,7 @@ def running_pids(
-     Matches the whole ``--user-data-dir=<dir>`` token, terminated by
-     whitespace or the end of the command line, so ``2-a`` never matches
-     ``2-ab``; helpers inherit the flag, so one window is several PIDs.
-+    On Windows most of them quote the directory (``_windows_dir_pattern``).
-     The pattern is POSIX ERE for ``pgrep``: ``[[:space:]]``, not ``\\s``,
-     which BSD ``pgrep`` (macOS) does not understand and never matches.
-     Empty on every failure: not knowing reads as "not running", which only
-@@ -397,14 +460,13 @@ def running_pids(
-     closed, so a failed check raises ``SessionError`` instead.
-     """
-     platform = platform or Platform.detect()
--    needle = _user_data_arg(data_dir)
-     me = os.getpid()
+ def _start_windows(profile: Path) -> None:
+     """Start the app on ``profile`` through the per-user install's launcher,
+-    with a login session's variables, and return at once.
++    or the MSIX package's alias without one, with a login session's
++    variables, and return at once.
+ 
+     Where a copy already runs on ``profile`` the app hands the start over to
+     it, and that copy shows its window.
+@@ -517,14 +547,14 @@ def _start_windows(profile: Path) -> None:
+             f"Could not read the variables to start Claude Desktop with: {e}"
+         ) from e
+     local = next((v for k, v in env.items() if k.upper() == "LOCALAPPDATA"), "")
+-    launcher = Path(local, *_WINDOWS_LAUNCHER)
+-    if not local or not launcher.is_file():
++    launcher = _windows_launcher(local)
++    if launcher is None:
+         raise DesktopError(
+             "Could not start Claude Desktop: no launcher at "
+-            f"{launcher if local else _WINDOWS_LAUNCHER_HINT}. Is the app "
+-            f"installed? ({DOWNLOAD_URL}) cswap desktop works with the app "
+-            "installed per user. The MSIX package of the app is not "
+-            "supported: it was not tried."
++            f"{Path(local, *_WINDOWS_LAUNCHER) if local else _WINDOWS_LAUNCHER_HINT}"
++            " and no MSIX package of the app (its alias "
++            f"{'\\'.join(_WINDOWS_MSIX_ALIAS)} is not there either). Is the "
++            f"app installed? ({DOWNLOAD_URL})"
+         )
      try:
-         if platform == Platform.WINDOWS:
--            proc = _windows_matching_pids(needle)
-+            proc = _windows_matching_pids(data_dir)
-             failed = proc.returncode != 0
-         else:
--            pattern = re.escape(needle) + r"([[:space:]]|$)"
-+            pattern = re.escape(_user_data_arg(data_dir)) + r"([[:space:]]|$)"
-             proc = subprocess.run(
-                 ["pgrep", "-f", pattern],
-                 capture_output=True, text=True, timeout=10,
-@@ -433,21 +495,19 @@ def running_pids(
-     return pids
- 
- 
--def _windows_matching_pids(needle: str) -> subprocess.CompletedProcess:
-+def _windows_matching_pids(data_dir: Path) -> subprocess.CompletedProcess:
-     """The CIM query listing, one per line on stdout, the PIDs whose
--    command line carries ``needle`` as a whole token.
--
--    The token ends at whitespace, a closing quote (Windows quotes an
--    argument that holds a space) or the end of the line, the same rule as
--    the POSIX pattern. The PowerShell running the query carries ``needle``
--    in its own command line, so it skips ``$PID`` or every account would
--    always read as open. The quote is ``\\x22`` in the regex: a literal
--    ``"`` would have to survive the trip through ``powershell.exe``'s own
--    argument parsing.
-+    command line carries ``--user-data-dir=<data_dir>`` as a whole token
-+    (``_windows_dir_pattern``): the main process and the crash handler as
-+    the argument was given, 5 of a window's 7 processes with the directory
-+    quoted (Claude Desktop 18.35363.2, the MSIX package).
+         _spawn_detached([str(launcher), f"--user-data-dir={profile}"], env)
+diff --git a/src/claude_swap/desktop_manager.py b/src/claude_swap/desktop_manager.py
+index fdcb8f64f2ba3dd18e68c62c5ac429c451c5bba3..1f4db7d21bb3df73466ecfb319cb61769712290c 100644
+--- a/src/claude_swap/desktop_manager.py
++++ b/src/claude_swap/desktop_manager.py
+@@ -105,25 +105,38 @@ _STOCK_MAIN = re.compile(r"\.app/Contents/MacOS/Claude(?: -|$)")
+ def stock_dir() -> Path:
+     """The data folder of the normal app, the copy started with no
+     ``--user-data-dir`` (Electron's ``app.getPath("userData")`` for
+-    ``Claude``)."""
++    ``Claude``).
 +
-+    The PowerShell running the query carries the directory in its own
-+    command line, so it skips ``$PID`` or every account would always read
-+    as open.
-     """
--    literal = needle.replace("'", "''")
-     script = (
--        f"$p = [regex]::Escape('{literal}') + '(\\s|\\x22|$)'; "
-+        _windows_dir_pattern(data_dir) +
-         "Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID "
-         "-and $_.CommandLine -ne $null -and $_.CommandLine -cmatch $p } "
-         "| ForEach-Object { $_.ProcessId }"
-@@ -469,7 +529,11 @@ def quit_instance(
-     helper killed underneath them counts as a crash and the next start
-     opens with a restore bar. Only the forced round hits every process.
-     Returns True when something was running. ``pids_of`` replaces the
--    lookup by ``--user-data-dir``, for the stock profile.
-+    lookup by ``--user-data-dir``, for the stock profile. On Windows the
-+    polite round is ``taskkill /T`` without ``/F``, which left every
-+    process of a window running for the 12 seconds it was watched, so
-+    there the forced round is what closes it (Claude Desktop 18.35363.2,
-+    the MSIX package).
-     """
-     platform = platform or Platform.detect()
-     pids_of = pids_of or (lambda: running_pids(data_dir, platform))
-@@ -628,11 +692,10 @@ class DesktopManager:
++    Windows has two installs. The per-user one keeps ``%APPDATA%\\Claude``;
++    the MSIX package keeps ``%LOCALAPPDATA%\\Claude-Data\\<publisher id>``,
++    and is the normal app only where the per-user launcher is missing, as
++    ``desktop._windows_launcher`` starts the per-user install first. What
++    an earlier per-user install left in ``%APPDATA%`` is then not taken
++    for it.
++    """
+     home = Path.home()
+     if desktop._windows():
++        local = _windows_local()
++        launcher = desktop._windows_launcher(str(local))
++        if launcher is not None and launcher == local.joinpath(*desktop._WINDOWS_MSIX_ALIAS):
++            return local.joinpath(*desktop._WINDOWS_MSIX_DATA)
+         appdata = os.environ.get("APPDATA")
+         return (Path(appdata) if appdata else home / "AppData" / "Roaming") / "Claude"
+     return home / "Library" / "Application Support" / "Claude"
  
-     def window_dir(self, account_num: str, email: str) -> Path:
-         """The profile of the account's window: the stock app's for the
--        account signed in there, else its own. On Windows that takes the
--        app's per-user install, whose profile the stock one is. The MSIX
--        package keeps its data in ``%LOCALAPPDATA%\\Claude-Data`` (Claude
--        Desktop 18.35363.2), and a profile an earlier install left in
--        ``%APPDATA%`` would never read as open."""
-+        account signed in there, else its own. On Windows that takes one
-+        of the installs ``default_user_data_dir`` knows the profile of:
-+        with only a copy ``desktop.appPath`` names, a profile an earlier
-+        install left behind would never read as open."""
-         uuid = self._account_uuid(account_num)
-         stock = default_user_data_dir(self.platform)
-         if uuid and self._stock_installed() and stock_account_uuid(stock) == uuid:
-@@ -905,7 +968,10 @@ class DesktopManager:
-         repointed. With sharing off, a link is removed and the app grows a
-         private directory again. A link is a symlink, or on Windows a
-         junction, which needs no privilege; a volume that takes no junction
--        keeps the profile private.
-+        keeps the profile private. What a repointed link led to is not
-+        merged: it was another stock profile's copy, not this profile's
-+        own, and other windows may still be linked to it. It is named, so
-+        nothing stops being listed without a word.
-         """
-         from claude_swap.settings import load_desktop_settings
  
-@@ -928,6 +994,17 @@ class DesktopManager:
-             if is_link(dest):
-                 if link_points_at(dest, src):
-                     continue
-+                try:
-+                    left = any(dest.iterdir())
-+                except (FileNotFoundError, NotADirectoryError):
-+                    left = False  # the link led nowhere
-+                except OSError:
-+                    left = True  # not knowing is not empty
-+                if left:
-+                    print(dimmed(
-+                        f"  {name} is now shared from {src}; what "
-+                        f"{os.path.realpath(dest)} holds stays there"
-+                    ))
-                 remove_link(dest)
-             elif dest.is_dir():
-                 # The stock app rewrites its archived lists while it is open.
+-def _windows_launcher() -> Path:
+-    """The launcher of the app's per-user install on Windows."""
++def _windows_local() -> Path:
+     local = os.environ.get("LOCALAPPDATA")
+-    base = Path(local) if local else Path.home() / "AppData" / "Local"
+-    return base.joinpath(*desktop._WINDOWS_LAUNCHER)
++    return Path(local) if local else Path.home() / "AppData" / "Local"
+ 
+ 
+ def stock_installed() -> bool:
+     """Is the install there whose data folder ``stock_dir`` names? On
+     Windows a folder an earlier install left behind is no window."""
+-    return not desktop._windows() or _windows_launcher().is_file()
++    return (
++        not desktop._windows()
++        or desktop._windows_launcher(str(_windows_local())) is not None
++    )
+ 
+ 
+ def stock_account_uuid(stock: Path, *, strict: bool = False) -> str | None:
+@@ -224,10 +237,11 @@ def _start_stock() -> None:
+                 f"Could not read the variables to start Claude Desktop with: {e}"
+             ) from e
+         local = next((v for k, v in env.items() if k.upper() == "LOCALAPPDATA"), "")
+-        launcher = Path(local, *desktop._WINDOWS_LAUNCHER)
+-        if not local or not launcher.is_file():
++        launcher = desktop._windows_launcher(local)
++        if launcher is None:
+             raise desktop.DesktopError(
+-                f"Could not start Claude Desktop: no launcher at {launcher}."
++                "Could not start Claude Desktop: neither its per-user "
++                "launcher nor its MSIX package was found."
+             )
+         try:
+             desktop._spawn_detached([str(launcher)], env)
 diff --git a/tests/test_desktop.py b/tests/test_desktop.py
-index 4b82eca944151a72f4ec2e41ffdca5b2a205f085..3769fac51774685d68987e5bcae723f6afe42cbf 100644
+index b4bfb36ec8cfdbefa3f1e799af23bbb25cda80d7..c20fe085768dbb0aa1ce95b69ee2b7db0dc62773 100644
 --- a/tests/test_desktop.py
 +++ b/tests/test_desktop.py
-@@ -14,7 +14,7 @@ import os
- import re
- import subprocess
- import sys
--from pathlib import Path, PurePosixPath
-+from pathlib import Path, PurePosixPath, PureWindowsPath
- from unittest.mock import MagicMock, patch
+@@ -778,9 +778,7 @@ class TestStartOnWindows:
+         desktop._start(tmp_path / "a_b.co")
+         assert self.spawned[0][0][0] == str(install)
  
- import pytest
-@@ -101,11 +101,16 @@ class TestFindApp:
-         with pytest.raises(ConfigError, match="no official Linux build"):
-             find_app(None, Platform.LINUX)
+-    def test_missing_launcher_says_the_msix_package_is_not_supported(
+-        self, install: Path
+-    ):
++    def test_missing_launcher_and_package_start_nothing(self, install: Path):
+         install.unlink()
+         with pytest.raises(desktop.DesktopError) as caught:
+             desktop._start_windows(Path("x"))
+@@ -789,6 +787,20 @@ class TestStartOnWindows:
+         assert desktop.DOWNLOAD_URL in str(caught.value)
+         assert self.spawned == []
  
--    def test_windows_candidate_follows_localappdata(self, tmp_path, monkeypatch):
-+    def test_windows_candidates_follow_localappdata(self, tmp_path, monkeypatch):
-+        """The per-user launcher, then the MSIX package's execution alias."""
-         monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
-+        alias = tmp_path / "Microsoft" / "WindowsApps" / "claude-desktop.exe"
-         assert desktop.default_app_candidates(Platform.WINDOWS) == [
--            tmp_path / "AnthropicClaude" / "claude.exe"
-+            tmp_path / "AnthropicClaude" / "claude.exe", alias,
-         ]
++    def test_without_the_launcher_the_msix_package_is_started_through_its_alias(
++        self, install: Path, tmp_path: Path
++    ):
++        alias = install.parents[1] / "Microsoft" / "WindowsApps" / "claude-desktop.exe"
 +        alias.parent.mkdir(parents=True)
 +        alias.write_bytes(b"")
-+        assert find_app(None, Platform.WINDOWS) == alias
- 
- 
- class TestLaunch:
-@@ -212,17 +217,60 @@ class TestRunningPids:
-         argv = run.call_args.args[0]
-         assert argv[0] == "powershell"
-         script = argv[-1]
--        assert f"--user-data-dir={tmp_path / '1-a'}" in script
--        # The query's own PowerShell carries the needle: it must skip itself,
--        # and match the whole token, not a substring.
-+        assert f"$d = [regex]::Escape('{tmp_path / '1-a'}'); " in script
-+        # The query's own PowerShell carries the needle: it must skip itself.
-         assert "$_.ProcessId -ne $PID" in script
--        assert "-cmatch $p" in script and "'(\\s|\\x22|$)'" in script
-+        assert "-cmatch $p" in script
-         assert '"' not in script
- 
-+    @staticmethod
-+    def _pattern(directory):
-+        """The regex ``_windows_dir_pattern`` has PowerShell build."""
-+        script = desktop._windows_dir_pattern(directory)
-+        head, _, body = script.partition("; $p = ")
-+        assert head == f"$d = [regex]::Escape('{directory}')"
-+        parts = [part.strip() for part in body.rstrip("; ").split(" + ")]
-+        return re.compile("".join(
-+            re.escape(str(directory)) if part == "$d" else part.strip("'") for part in parts
-+        ))
++        folder = tmp_path / "with space" / "a_b.co"
++        desktop._start_windows(folder)
++        # With both installs, the per-user one.
++        assert self.spawned[-1][0] == [str(install), f"--user-data-dir={folder}"]
++        install.unlink()
++        desktop._start_windows(folder)
++        assert self.spawned[-1][0] == [str(alias), f"--user-data-dir={folder}"]
 +
-+    def test_windows_matches_the_forms_a_window_writes(self):
-+        """The command lines of a window of Claude Desktop 18.35363.2 (the
-+        MSIX package), on a profile path without a space and with one."""
-+        exe = '"C:\\Program Files\\WindowsApps\\Claude_x\\app\\Claude.exe"'
-+        plain = PureWindowsPath("C:\\Users\\live\\desktop\\2-a")
-+        spaced = PureWindowsPath("C:\\Users\\live\\b k\\desktop\\2-a")
-+        for directory in (plain, spaced):
-+            bare = f"--user-data-dir={directory}"
-+            given = f'"{bare}"' if " " in str(directory) else bare
-+            pattern = self._pattern(directory)
-+            for line in (
-+                f"C:\\Users\\live\\claude-desktop.exe {given}",
-+                f"{exe} --type=crashpad-handler {given} /prefetch:4",
-+                f'{exe} --type=renderer --user-data-dir="{directory}" --lang=en',
-+                f'{exe} --type=gpu-process --user-data-dir="{directory}"',
-+            ):
-+                assert pattern.search(line), line
-+
-+    def test_windows_matches_no_longer_directory(self):
-+        """``2-a`` is neither ``2-ab`` nor ``2-a b``, however it is quoted."""
-+        exe = "C:\\x\\Claude.exe"
-+        directory = PureWindowsPath("C:\\Users\\live\\desktop\\2-a")
-+        pattern = self._pattern(directory)
-+        for line in (
-+            f"{exe} --user-data-dir={directory}b",
-+            f'{exe} --type=renderer --user-data-dir="{directory}b" --lang=en',
-+            f'{exe} --type=renderer --user-data-dir="{directory} b" --lang=en',
-+            f'{exe} "--user-data-dir={directory} b"',
-+            f'{exe} --type=crashpad-handler "--user-data-dir={directory} b" /prefetch:4',
-+        ):
-+            assert not pattern.search(line), line
-+
-     @pytest.mark.skipif(sys.platform != "win32", reason="CIM is Windows-only")
-     def test_matches_the_whole_token_through_the_real_cim(self, tmp_path):
-         """Run the query through the real PowerShell: it must not report
--        itself, whose command line carries the needle, nor ``2-ab``."""
-+        itself, whose command line carries the needle, nor ``2-ab`` or
-+        ``2-a b``, and it must find the directory a helper quotes."""
-         data_dir = tmp_path / "2-a"
-         sleeper = "import time; time.sleep(30)"
-         # A venv's python.exe is a launcher that starts the base interpreter
-@@ -241,13 +289,27 @@ class TestRunningPids:
-                 (str(data_dir) + "b", []),
-             )
-         ]
-+        # A string is the command line as written: the quotes stay where a
-+        # helper puts them.
-+        procs += [
-+            subprocess.Popen(
-+                f'"{python}" -c "{sleeper}" --type=gpu-process --user-data-dir="{dir_}" --x',
-+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-+                stderr=subprocess.DEVNULL,
-+            )
-+            for dir_ in (data_dir, str(data_dir) + "b", str(data_dir) + " b")
-+        ]
-+        procs.append(subprocess.Popen(
-+            [python, "-c", sleeper, f"--user-data-dir={data_dir} b"],
-+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-+        ))
-         try:
-             found = desktop.running_pids(data_dir, Platform.WINDOWS)
-         finally:
-             for proc in procs:
-                 proc.kill()
-                 proc.wait()
--        assert sorted(found) == sorted(p.pid for p in procs[:2])
-+        assert sorted(found) == sorted(p.pid for p in (*procs[:2], procs[3]))
+     def test_login_environment_without_the_folder_starts_nothing(
+         self, install: Path
+     ):
+diff --git a/tests/test_desktop_manager.py b/tests/test_desktop_manager.py
+index 6c000ab003653e05a8bf0f9658c131016cd08eec..421cb55c066bffb42d551adbf6c8ebf096b69ba4 100644
+--- a/tests/test_desktop_manager.py
++++ b/tests/test_desktop_manager.py
+@@ -1352,7 +1352,7 @@ class TestStockWindow:
+         monkeypatch.setattr(desktop, "_login_env", lambda: {"LocalAppData": str(tmp_path)})
+         spawned = []
+         monkeypatch.setattr(desktop, "_spawn_detached", lambda argv, env: spawned.append(argv))
+-        with pytest.raises(desktop.DesktopError, match="no launcher"):
++        with pytest.raises(desktop.DesktopError, match="neither its per-user launcher"):
+             dm._start_stock()
+         launcher = tmp_path / "AnthropicClaude" / "claude.exe"
+         launcher.parent.mkdir()
+@@ -1438,6 +1438,58 @@ class TestStockWindow:
+         launcher.write_bytes(b"")
+         assert manager.window_dir("1") == signed_in
  
- 
- class TestWindowPid:
-@@ -540,7 +602,7 @@ class TestSharedState:
-         assert target.read_text() == theirs
-         assert [p.read_text() for p in aside] == [mine]
- 
--    def test_link_elsewhere_is_repointed(self, manager, stock, tmp_path):
-+    def test_link_elsewhere_is_repointed(self, manager, stock, tmp_path, capsys):
-         data_dir = manager.data_dir("1", "account1@example.com")
-         data_dir.mkdir(parents=True)
-         elsewhere = tmp_path / "elsewhere"
-@@ -550,6 +612,52 @@ class TestSharedState:
-         assert (data_dir / "claude-code-sessions").resolve() == (
-             stock / "claude-code-sessions"
-         ).resolve()
-+        assert "stays there" not in capsys.readouterr().out
-+
-+    def test_what_a_repointed_link_led_to_stays_and_is_named(
-+        self, manager, stock, tmp_path, capsys
-+    ):
-+        """The stock profile moved, as it does on Windows once the MSIX
-+        package's folder is known: the old shared copy is not merged, and
-+        the user is told where it is."""
-+        data_dir = manager.data_dir("1", "account1@example.com")
-+        data_dir.mkdir(parents=True)
-+        old = tmp_path / "old stock" / "claude-code-sessions"
-+        (old / "uuid-1").mkdir(parents=True)
-+        (old / "uuid-1" / "local_a.json").write_text("a")
-+        (data_dir / "claude-code-sessions").symlink_to(old)
-+        manager.sync_shared_state(data_dir)
-+        assert (data_dir / "claude-code-sessions").resolve() == (
-+            stock / "claude-code-sessions"
-+        ).resolve()
-+        assert (old / "uuid-1" / "local_a.json").read_text() == "a"
-+        said = capsys.readouterr().out
-+        assert f"what {old.resolve()} holds stays there" in said
-+
-+    def test_a_repointed_link_that_cannot_be_read_is_named_a_dangling_one_is_not(
-+        self, manager, stock, tmp_path, capsys
-+    ):
-+        data_dir = manager.data_dir("1", "account1@example.com")
-+        data_dir.mkdir(parents=True)
-+        link = data_dir / "claude-code-sessions"
-+        link.symlink_to(tmp_path / "gone")
-+        manager.sync_shared_state(data_dir)
-+        assert "stays there" not in capsys.readouterr().out
-+        link.unlink()
-+        old = tmp_path / "old stock"
-+        old.mkdir()
-+        link.symlink_to(old)
-+        iterdir = Path.iterdir
-+
-+        def unreadable(path):
-+            if path == link:
-+                raise PermissionError(13, "denied")
-+            return iterdir(path)
-+
-+        with patch.object(Path, "iterdir", unreadable):
-+            manager.sync_shared_state(data_dir)
-+        assert f"what {old.resolve()} holds stays there" in capsys.readouterr().out
-+        assert link.resolve() == (stock / "claude-code-sessions").resolve()
- 
-     def test_sharing_off_removes_the_link_and_keeps_a_real_dir(
-         self, manager, stock
-@@ -1367,6 +1475,7 @@ class TestSharedState:
-             home / "Library" / "Application Support" / "Claude"
-         )
-         monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
-+        monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "Local"))
-         assert desktop.default_user_data_dir(Platform.WINDOWS) == (
-             tmp_path / "Roaming" / "Claude"
-         )
-@@ -1499,6 +1608,63 @@ class TestStockWindow:
-             launcher.write_bytes(b"")
-             assert manager.window_dir("1", "account1@example.com") == stock
- 
-+    def test_on_windows_the_msix_package_keeps_its_profile_outside_appdata(
++    def test_on_windows_the_msix_package_keeps_its_data_outside_appdata(
 +        self, tmp_path, monkeypatch
 +    ):
-+        """The package's data folder is the stock profile when only the
++        """The package's data folder is the normal app's when only the
 +        package is installed: what an earlier install left in %APPDATA% is
-+        not, and with both installs the per-user one is the stock app."""
++        not, and with both installs the per-user one is the normal app."""
 +        local = tmp_path / "Local"
++        monkeypatch.setattr(desktop, "_windows", lambda: True)
 +        monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
 +        monkeypatch.setenv("LOCALAPPDATA", str(local))
 +        (tmp_path / "Roaming" / "Claude").mkdir(parents=True)
-+        per_user, alias = desktop.default_app_candidates(Platform.WINDOWS)
++        assert not dm.stock_installed()
++        alias = local / "Microsoft" / "WindowsApps" / "claude-desktop.exe"
 +        alias.parent.mkdir(parents=True)
 +        alias.write_bytes(b"")
-+        assert desktop.default_user_data_dir(Platform.WINDOWS) == (
-+            local / "Claude-Data" / "claude_pzs8sxrjxfjjc"
-+        )
++        assert dm.stock_installed()
++        assert dm.stock_dir() == local / "Claude-Data" / "claude_pzs8sxrjxfjjc"
++        per_user = local / "AnthropicClaude" / "claude.exe"
 +        per_user.parent.mkdir()
 +        per_user.write_bytes(b"")
-+        assert desktop.default_user_data_dir(Platform.WINDOWS) == (
-+            tmp_path / "Roaming" / "Claude"
-+        )
++        assert dm.stock_dir() == tmp_path / "Roaming" / "Claude"
 +
-+    def test_on_windows_the_stock_login_takes_the_msix_package(
++    def test_on_windows_the_login_takes_the_msix_package(
 +        self, manager, tmp_path, monkeypatch, sample_sequence_data
 +    ):
 +        """The account signed in to the package's app has that app as its
 +        window: found by the lock file and its helpers, started through
-+        the alias with no profile."""
++        the alias with no folder."""
 +        local = tmp_path / "Local"
++        monkeypatch.setattr(desktop, "_windows", lambda: True)
 +        monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
 +        monkeypatch.setenv("LOCALAPPDATA", str(local))
 +        alias = local / "Microsoft" / "WindowsApps" / "claude-desktop.exe"
@@ -534,33 +303,18 @@ index 4b82eca944151a72f4ec2e41ffdca5b2a205f085..3769fac51774685d68987e5bcae723f6
 +        (stock / "config.json").write_text(json.dumps({
 +            "lastKnownAccountUuid": sample_sequence_data["accounts"]["1"]["uuid"],
 +        }))
-+        manager.platform = Platform.WINDOWS
-+        manager._app = None
-+        assert manager.app() == alias
-+        assert manager.window_dir("1", "account1@example.com") == stock
-+        assert manager.window_dir("2", "account2@example.com") == (
-+            manager.data_dir("2", "account2@example.com")
-+        )
-+        with patch.object(desktop, "windows_lock_held", return_value=True), \
-+             patch.object(desktop, "windows_stock_pids", return_value=[7, 8]) as listing:
-+            assert manager.window_pids(stock) == [7, 8]
++        assert manager.window_dir("1") == stock
++        assert manager.window_dir("2") == manager.data_dir("2")
++        with patch.object(desktop, "_lock_held", return_value=True), \
++             patch.object(dm, "windows_stock_pids", return_value=[7, 8]) as listing:
++            assert dm.stock_pids() == [7, 8]
 +        assert listing.call_args.args == (stock,)
-+        with patch.object(desktop, "windows_lock_held", return_value=False), \
-+             patch.object(desktop, "running_pids", return_value=[]), \
-+             patch.object(manager, "sync_session_index", return_value=0), \
-+             patch.object(desktop, "launch") as launch:
-+            assert manager.open(["1"]) == 0
-+        assert launch.call_args.args == (alias, None, Platform.WINDOWS)
++        spawned = []
++        monkeypatch.setattr(desktop, "_login_env", lambda: {"LOCALAPPDATA": str(local)})
++        monkeypatch.setattr(desktop, "_spawn_detached", lambda argv, env: spawned.append(argv))
++        dm._start_stock()
++        assert spawned == [[str(alias)]]
 +
-     def test_on_windows_the_lock_file_says_whether_the_stock_app_runs(self, windows, stock):
-         with patch.object(desktop, "windows_stock_pids", return_value=[7, 8]) as listing:
-             with patch.object(desktop, "windows_lock_held", return_value=False):
-@@ -1550,7 +1716,7 @@ class TestStockWindow:
-             assert desktop.windows_stock_pids(stock) == [9644, 16736]
-             script = run.call_args.args[0][-1]
-             quoted = str(stock).replace("'", "''")
--            assert f"'--user-data-dir=\\x22?' + [regex]::Escape('{quoted}')" in script
-+            assert f"$d = [regex]::Escape('{quoted}'); " in script
-             # Nothing that would have to survive powershell.exe's own parsing.
-             assert '"' not in script
-             run.side_effect = subprocess.TimeoutExpired("powershell", 20)
+     def test_on_windows_the_lock_file_says_whether_the_normal_app_runs(
+         self, windows, signed_in
+     ):

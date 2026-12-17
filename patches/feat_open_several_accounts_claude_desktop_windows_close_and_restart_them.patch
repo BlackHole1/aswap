@@ -1,0 +1,734 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kevin Cui <bh@bugs.cc>
+Date: Wed, 16 Dec 2026 23:42:54 -0500
+Subject: feat: open several accounts' Claude Desktop windows, close and
+ restart them
+
+`cswap desktop` (upstream #651, #653) takes one account: it opens that
+account's window or brings it forward. Working with several accounts
+means one command per window, and nothing closes a window: on macOS the
+user quits each copy by hand, and on Windows, where closing the window
+leaves the app running, through File > Exit in that window. `cswap
+remove`, `cswap desktop N --delete` and `cswap purge` all refuse while a
+window is open and can only say "quit that window first".
+
+`cswap desktop` now also takes several accounts and three options:
+
+- `cswap desktop 1 2` and `cswap desktop --all` open one window per
+  account. Each goes through upstream's own single-window command, so a
+  window opens, and reports, exactly as it does when asked for alone. An
+  account that fails does not stop the others; the command exits 1.
+- `cswap desktop --quit <accounts|--all>` closes the windows. `--all`
+  also closes a window on a folder under `desktop/` that is no account's,
+  the kind `purge` refuses on.
+- `cswap desktop --restart <accounts|--all>` closes a window, waits until
+  the app is gone and opens it again; `--all` restarts the windows that
+  are open and opens no other. A window still closing when the wait runs
+  out is reported and not reopened, since the copy about to exit would be
+  taken for the open window.
+
+A bare `cswap desktop`, one account and `--delete` are handed to
+upstream's command with their arguments untouched.
+
+Closing is in the new `desktop_manager.py`. The copy to close is found by
+the `--user-data-dir=<folder>` argument its processes carry, with the
+helpers of `chromium.py` that `cswap chrome` already uses: TERM to the
+main process, then KILL to every process of the copy after 5 seconds
+(`taskkill` on Windows). The folder is the one `desktop.profile_dir`
+names for the account, so the stock app, which carries no such argument,
+is never closed. A test feeds one process list to both lookups and pins
+that the main process `desktop.py` knows is the one asked to quit.
+
+diff --git a/docs/architecture.md b/docs/architecture.md
+index d57eef092d8a8811b00604db197e4650b988fa8c..f2431c37c326cf0d989a16690f3945563b3f3f57 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -26,6 +26,7 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
+ - `session.py`: `SessionManager`, behind `cswap run`. `mappings.py` maps a directory to an account.
+ - `signin.py`: runs Claude Code's own sign-in in a scratch profile for `cswap login` and returns what it stored.
+ - `desktop.py`: behind `cswap desktop`. Starts a copy of the Claude Desktop app per account on a data folder of its own and finds the running ones.
++- `desktop_manager.py`: closes and restarts the windows `desktop.py` opens, by account, through `chromium.py`.
+ - `chrome.py`: behind `cswap chrome`. Opens Chrome per account on a profile folder of its own. `chromium.py` finds and ends the processes of an app started on a data folder of its own.
+ - `usage_store.py`: `UsageStore`, the per-account usage table. `poll_policy.py` holds every polling number. `snapshot_source.py` is the read path for dashboards.
+ - `oauth.py`: the token, usage and profile endpoints, the header probe, and the formatting of reset times. `subscription.py` reads the plan label; `pace.py` computes the weekly pace marker.
+diff --git a/docs/desktop.md b/docs/desktop.md
+index 03ec02d7de2b711cdcb45ba155e92f0e3138c1a7..93a0c0216b0998588ba48d040867fe900dce38f1 100644
+--- a/docs/desktop.md
++++ b/docs/desktop.md
+@@ -9,10 +9,16 @@ Reference for `cswap desktop`. It is experimental and works on macOS and Windows
+ ```bash
+ cswap desktop 2                 # open account 2's window, or bring it forward
+ cswap desktop user@example.com  # by email, or by alias
++cswap desktop 1 2               # several accounts, one window each
++cswap desktop --all             # every account
+ cswap desktop                   # list the windows: open or closed, size on disk
++cswap desktop --quit 2          # close account 2's window
++cswap desktop --restart 2       # close it and open it again
+ cswap desktop 2 --delete        # delete account 2's desktop folder
+ ```
+ 
++With several accounts, or `--all`, each window opens the way one does. An account that fails does not stop the others, and the command exits 1.
++
+ `cswap switch` and `cswap auto` do not touch the desktop app. They change the login of the command line and the IDE extensions, as before.
+ 
+ ## How it works
+@@ -27,11 +33,19 @@ The app is started with the environment of a login session, not your terminal's.
+ 
+ Measured on Claude Desktop 18.35363.2, on macOS and on Windows 11.
+ 
++## Closing and restarting
++
++`cswap desktop --quit 2` closes account 2's window: it asks the copy of the app on that account's folder to quit, and ends it when it is still running 5 seconds later. `--quit --all` closes every account's window, and a window on a folder in `desktop/` that is no account's. A window's processes are found by the `--user-data-dir` they were started with, so your normal app is never closed.
++
++`cswap desktop --restart 2` closes the window, waits until the app is gone, and opens it again. A window that was closed is opened. `--restart --all` restarts the windows that are open and opens no other.
++
++On Windows the app did not quit when asked, so there it is ended after the 5 seconds (seen with the MSIX package of Claude Desktop 18.35363.2).
++
+ ## On Windows
+ 
+ cswap starts the app through the launcher of its per-user install, `%LOCALAPPDATA%\AnthropicClaude\claude.exe`. Without that file `cswap desktop` says so and starts nothing. The MSIX package of the app is not supported: it was not tried.
+ 
+-Closing a window does not quit the app. It keeps running, `cswap desktop` lists the window as open, and `cswap desktop 2` shows it again. To quit, choose **File**, then **Exit**, in the menu at the top left of that window. cswap never ends the app for you.
++Closing a window does not quit the app. It keeps running, `cswap desktop` lists the window as open, and `cswap desktop 2` shows it again. To quit, choose **File**, then **Exit**, in the menu at the top left of that window, or run `cswap desktop --quit 2`.
+ 
+ ## Signing in
+ 
+@@ -59,7 +73,7 @@ Read in the app's code, not tried: a copy on its own data folder turns off the l
+ 
+ Each account's window has a folder in `desktop/` under the [backup directory](../README.md#data-locations), named after the account's email. It holds that window's sign-in, its list of conversations and the Claude Code the app downloads for its Code tab, which makes it several hundred megabytes.
+ 
+-The folder is deleted with its account by `cswap remove`, which names it before asking, by `cswap desktop N --delete`, and with everything else by `cswap purge`. All three refuse while the window is open: quit that window first. On Windows a closed window still counts as open until you [quit the app](#on-windows). A window you open while `cswap purge` is deleting waits, and is then not started. `cswap swap` and `cswap move` leave the folder with its account.
++The folder is deleted with its account by `cswap remove`, which names it before asking, by `cswap desktop N --delete`, and with everything else by `cswap purge`. All three refuse while the window is open: quit that window first, with `cswap desktop --quit N`. On Windows a closed window still counts as open until you [quit the app](#on-windows). A window you open while `cswap purge` is deleting waits, and is then not started. `cswap swap` and `cswap move` leave the folder with its account.
+ 
+ Opening a window and deleting a folder take turns through one empty lock file, `~/.claude/.cswap-desktop.lock`. `cswap purge` leaves it behind.
+ 
+diff --git a/src/claude_swap/chromium.py b/src/claude_swap/chromium.py
+index 88507c3a6c615ac995049b04036769438e5f3823..08ad563b399d6040193b04bcbe013850897d4fbd 100644
+--- a/src/claude_swap/chromium.py
++++ b/src/claude_swap/chromium.py
+@@ -8,6 +8,8 @@ profile, whose main process carries none.
+ 
+ ``chrome.py`` finds and closes each account's browser through this module
+ and moves a profile folder that is named after a slot number.
++``desktop_manager.py`` closes each account's Claude Desktop window through
++it.
+ """
+ 
+ from __future__ import annotations
+diff --git a/src/claude_swap/cli.py b/src/claude_swap/cli.py
+index 327eae18bd75df481eac586acb7ac2aad374d4c3..8b611b17dcd47195472d39c44e1d62db83e07d84 100644
+--- a/src/claude_swap/cli.py
++++ b/src/claude_swap/cli.py
+@@ -922,6 +922,128 @@ def _unclaimed_command(argv: list[str]) -> None:
+         sys.exit(130)
+ 
+ 
++def _desktop_open_each(identifiers: list[str], debug: bool = False) -> int:
++    """Open the window of each account in turn; 1 when any did not open.
++
++    Each goes through ``_desktop_command``, so a window opens the same way
++    and says the same whether it was asked for alone or with others.
++    """
++    failed = False
++    for ident in identifiers:
++        try:
++            _desktop_command([ident, "--debug"] if debug else [ident])
++        except SystemExit as stop:
++            if stop.code == 130:
++                raise
++            failed = failed or bool(stop.code)
++    return 1 if failed else 0
++
++
++def _desktop_windows_command(argv: list[str]) -> None:
++    """Handle `cswap desktop [NUM|EMAIL ...] [--all] [--quit | --restart]`.
++
++    A bare `cswap desktop`, one account, and `--delete` are
++    ``_desktop_command``'s, which gets the arguments as they came. Several
++    accounts and `--all` open one window each through it. What closes a
++    window is in ``desktop_manager.py``.
++    """
++    parser = argparse.ArgumentParser(
++        prog=f"{_prog_name()} desktop",
++        description=(
++            "[EXPERIMENTAL, macOS and Windows] Open a Claude Desktop window "
++            "for a stored account, beside the normal app and the other "
++            "accounts' windows. Each window keeps its own sign-in: you sign "
++            "in there once. Several accounts, or --all, open one window "
++            "each. --quit closes the given accounts' windows and --restart "
++            "closes and reopens them. With no account, lists the windows. "
++            "Exits 1 if any account could not be opened, closed or "
++            "restarted."
++        ),
++        formatter_class=argparse.RawDescriptionHelpFormatter,
++        epilog="""
++Examples:
++  cswap desktop 2                 # open account 2's window, or bring it forward
++  cswap desktop user@example.com
++  cswap desktop work personal     # several at once, by number, email or alias
++  cswap desktop --all             # every account, one window each
++  cswap desktop                   # list the windows
++  cswap desktop --quit 2          # close account 2's window
++  cswap desktop --quit --all      # close every window
++  cswap desktop --restart 2       # close it and open it again
++  cswap desktop 2 --delete        # delete account 2's desktop folder
++        """,
++    )
++    parser.add_argument(
++        "accounts",
++        nargs="*",
++        metavar="NUM|EMAIL",
++        help="Accounts whose windows to open (number, email or alias). Omit "
++        "to list the windows.",
++    )
++    parser.add_argument("--all", action="store_true", help="Every stored account")
++    parser.add_argument(
++        "--quit", action="store_true",
++        help="Close the given accounts' windows instead of opening them",
++    )
++    parser.add_argument(
++        "--restart", action="store_true",
++        help="Close and reopen the given accounts' windows; with --all, the "
++        "windows that are open",
++    )
++    parser.add_argument(
++        "--delete",
++        action="store_true",
++        help="Delete the account's desktop folder (that window's sign-in and "
++        "its list of conversations) instead of opening the window",
++    )
++    parser.add_argument("--debug", action="store_true", help="Enable debug logging")
++    args = parser.parse_args(argv)
++    if args.all and args.accounts:
++        parser.error("--all takes no accounts")
++    if args.quit and args.restart:
++        parser.error("--quit and --restart are exclusive")
++    for flag in ("quit", "restart"):
++        if getattr(args, flag) and not (args.all or args.accounts):
++            parser.error(f"--{flag} needs an account or --all")
++    several = args.all or args.quit or args.restart or len(args.accounts) > 1
++    if args.delete and several:
++        parser.error("--delete takes one account and no other option")
++    if not several:
++        _desktop_command(argv)
++        return
++
++    try:
++        from claude_swap import desktop
++        from claude_swap.desktop_manager import DesktopManager
++
++        if not desktop.supported():
++            raise desktop.DesktopError(desktop.UNSUPPORTED)
++        switcher = ClaudeAccountSwitcher(debug=args.debug)
++        _guard_root(switcher)
++        manager = DesktopManager(switcher)
++        if args.quit:
++            code = manager.quit(args.accounts, args.all)
++        elif args.restart:
++            code = manager.restart(
++                args.accounts,
++                lambda number: _desktop_open_each([number], args.debug),
++                args.all,
++            )
++        else:
++            numbers = manager.numbers() if args.all else args.accounts
++            if not numbers:
++                print(dimmed("No accounts are managed yet."))
++            code = _desktop_open_each(numbers, args.debug)
++    except ClaudeSwitchError as e:
++        error(f"Error: {e}")
++        sys.exit(1)
++    except KeyboardInterrupt:
++        print(f"\n{dimmed('Operation cancelled')}")
++        sys.exit(130)
++    if code:
++        sys.exit(code)
++
++
+ def _desktop_command(argv: list[str]) -> None:
+     """Handle `cswap desktop [NUM|EMAIL] [--delete]`.
+ 
+@@ -2205,7 +2327,7 @@ def main() -> None:
+         _refresh_command(argv[1:])
+         return
+     if argv and argv[0] == "desktop":
+-        _desktop_command(argv[1:])
++        _desktop_windows_command(argv[1:])
+         return
+     if argv and argv[0] == "chrome":
+         _chrome_command(argv[1:])
+@@ -2265,6 +2387,9 @@ Commands:
+   %(prog)s run                        run the current dir's mapped account
+   %(prog)s rc <num|email> [name]      Remote Control as an account
+   %(prog)s desktop <num|email>        Claude Desktop window for an account (macOS, Windows)
++  %(prog)s desktop --all              one Claude Desktop window per account
++  %(prog)s desktop --quit <num|email> close an account's Claude Desktop window
++  %(prog)s desktop --restart <num|email> close and reopen it
+   %(prog)s desktop                    list the Claude Desktop windows
+   %(prog)s chrome <num|email ...>     open Chrome as an account, own profile + extension
+   %(prog)s chrome --all               one Chrome profile per account
+diff --git a/src/claude_swap/desktop_manager.py b/src/claude_swap/desktop_manager.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d8a079369f9ed19548ae6b55ea4db7f65ef3eac2
+--- /dev/null
++++ b/src/claude_swap/desktop_manager.py
+@@ -0,0 +1,135 @@
++"""Closing and restarting the Claude Desktop windows of accounts.
++
++``desktop.py`` opens one window on one data folder and never ends the app.
++This module works from the account table on top of it: it closes an
++account's window, and closes one and has it opened again.
++
++The copy to close is found by the ``--user-data-dir=<folder>`` argument its
++processes carry (``chromium.py``): the main process is asked to quit, and
++every process of the copy is ended once ``chromium.QUIT_TIMEOUT_S`` has
++passed. The folder is the one ``desktop.profile_dir`` names for the account,
++so it is the copy ``cswap desktop <account>`` started.
++"""
++
++from __future__ import annotations
++
++from collections.abc import Callable
++from pathlib import Path
++from typing import TYPE_CHECKING
++
++from claude_swap import desktop
++from claude_swap.chromium import quit_instance, wait_closed
++from claude_swap.exceptions import AccountNotFoundError, ConfigError
++from claude_swap.printer import accent, dimmed, error
++
++if TYPE_CHECKING:
++    from claude_swap.switcher import ClaudeAccountSwitcher
++
++
++class DesktopManager:
++    """Closes and restarts the Claude Desktop windows of accounts."""
++
++    def __init__(self, switcher: ClaudeAccountSwitcher):
++        self.switcher = switcher
++        self.platform = switcher.platform
++
++    # -- resolution --------------------------------------------------------
++
++    def numbers(self) -> list[str]:
++        """Every account's slot number, in the order ``cswap desktop`` lists
++        the windows."""
++        data = self.switcher._get_sequence_data_migrated() or {}
++        return [str(number) for number in data.get("sequence", [])]
++
++    def data_dir(self, number: str) -> Path:
++        """The data folder of the account's window (``desktop.profile_dir``)."""
++        accounts = (self.switcher._get_sequence_data() or {}).get("accounts", {})
++        return self.switcher._desktop_dir(accounts.get(str(number), {}))
++
++    def _targets(
++        self, identifiers: list[str], all_accounts: bool,
++        report: Callable[[str], None] = error,
++    ) -> list[tuple[str, str] | None]:
++        """(number, email) per requested account; an unknown one is reported
++        and is None, so the rest are still acted on."""
++        if all_accounts:
++            identifiers = self.numbers()
++        targets: list[tuple[str, str] | None] = []
++        for ident in identifiers:
++            try:
++                number, email, _ = self.switcher.resolve_account(ident)
++            except AccountNotFoundError:
++                report(f"  {ident}: account not found")
++                targets.append(None)
++                continue
++            except ConfigError as exc:
++                report(f"  {ident}: {exc}")
++                targets.append(None)
++                continue
++            targets.append((number, email))
++        return targets
++
++    # -- commands ----------------------------------------------------------
++
++    def quit(
++        self, identifiers: list[str], all_accounts: bool = False,
++        report: Callable[[str], None] = error,
++    ) -> int:
++        """Close the given accounts' windows. Returns 1 for an unknown account.
++
++        ``--all`` also closes a window on a folder under the desktop root
++        that is no account's, since ``purge`` refuses while one is open.
++        """
++        targets = self._targets(identifiers, all_accounts, report)
++        failed = any(t is None for t in targets)
++        seen: set[str] = set()
++        for target in targets:
++            if target is None:
++                continue
++            number, email = target
++            data_dir = self.data_dir(number)
++            seen.add(data_dir.name)
++            if quit_instance(data_dir, platform=self.platform):
++                print(f"  {number}. {email} {accent('closed')}")
++            else:
++                print(f"  {number}. {email} {dimmed('not open')}")
++        if all_accounts:
++            root = desktop.desktop_root(self.switcher.backup_dir)
++            for name in sorted(desktop.open_folders(self.switcher.backup_dir) or ()):
++                if name in seen:
++                    continue
++                if quit_instance(root / name, platform=self.platform):
++                    print(f"  {name} {accent('closed')} {dimmed('(no account slot)')}")
++        return 1 if failed else 0
++
++    def restart(
++        self, identifiers: list[str], reopen: Callable[[str], int],
++        all_accounts: bool = False, report: Callable[[str], None] = error,
++    ) -> int:
++        """Close the given accounts' windows and open them again; ``--all``
++        restarts the windows that are open and opens no other.
++
++        ``reopen`` opens the window of the slot number it is given and
++        returns 0 when it did. A window still closing when the wait runs
++        out is reported and not reopened: the copy that is about to exit
++        would be taken for the open window and brought forward. Returns 1
++        when any requested account could not be restarted.
++        """
++        targets = self._targets(identifiers, all_accounts, report)
++        failed = any(t is None for t in targets)
++        for target in targets:
++            if target is None:
++                continue
++            number, email = target
++            data_dir = self.data_dir(number)
++            label = f"{number}. {email}"
++            if quit_instance(data_dir, platform=self.platform):
++                if not wait_closed(data_dir, platform=self.platform):
++                    report(f"  {label}: its window is still closing; not reopened")
++                    failed = True
++                    continue
++                print(f"  {label} {accent('closed')}")
++            elif all_accounts:
++                continue
++            failed = bool(reopen(number)) or failed
++        return 1 if failed else 0
+diff --git a/tests/test_desktop_manager.py b/tests/test_desktop_manager.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..622f767a9c75f46e42b9f1b2b9f8aedf1bf32443
+--- /dev/null
++++ b/tests/test_desktop_manager.py
+@@ -0,0 +1,318 @@
++"""``desktop_manager.py`` and the ``cswap desktop`` options that take several
++accounts.
++
++Nothing here starts or ends an app: ``desktop.open_window`` and the lookups
++and signals of ``chromium.py`` are stand-ins.
++"""
++
++from __future__ import annotations
++
++import re
++from pathlib import PureWindowsPath
++from unittest.mock import MagicMock, patch
++
++import pytest
++
++from claude_swap import chromium, cli, desktop
++from claude_swap import desktop_manager as dm
++from claude_swap.desktop_manager import DesktopManager
++from claude_swap.models import Platform
++from claude_swap.switcher import ClaudeAccountSwitcher
++
++OPENED = desktop.OpenResult(pid=10, started=True, first_use=False)
++APP = "/Applications/Claude.app/Contents/MacOS/Claude"
++HELPER = (
++    "/Applications/Claude.app/Contents/Frameworks/Claude Helper (Renderer).app"
++    "/Contents/MacOS/Claude Helper (Renderer)"
++)
++
++
++def _plain(text: str) -> str:
++    return re.sub(r"\x1b\[[0-9;]*m", "", text)
++
++
++@pytest.fixture
++def switcher(temp_home, sample_sequence_data):
++    sw = ClaudeAccountSwitcher()
++    sw._setup_directories()
++    sw._write_json(sw.sequence_file, sample_sequence_data)
++    return sw
++
++
++@pytest.fixture
++def manager(switcher):
++    """A manager on macOS, whatever the host is."""
++    m = DesktopManager(switcher)
++    m.platform = Platform.MACOS
++    return m
++
++
++class TestLayout:
++    def test_an_accounts_folder_is_the_one_desktop_py_names(self, manager, switcher):
++        assert manager.data_dir("2") == desktop.profile_dir(
++            switcher.backup_dir, "account2@example.com", ""
++        )
++
++
++class TestTargets:
++    def test_numbers_are_in_listing_order(self, manager):
++        assert manager.numbers() == ["1", "2"]
++
++    def test_unknown_account_is_reported_and_the_rest_kept(self, manager):
++        said = []
++        targets = manager._targets(["nobody@example.com", "2"], False, said.append)
++        assert targets == [None, ("2", "account2@example.com")]
++        assert said == ["  nobody@example.com: account not found"]
++
++
++class TestSameCopy:
++    """What closes a window must find the copy that opening it started."""
++
++    def test_the_main_process_desktop_py_knows_is_the_one_asked_to_quit(
++        self, manager, monkeypatch
++    ):
++        folder = manager.data_dir("2")
++        other = manager.data_dir("1")
++        rows = [
++            (100, APP),
++            (200, f"{APP} --user-data-dir={folder}"),
++            (201, f"{HELPER} --type=renderer --user-data-dir={folder}"),
++            (300, f"{APP} --user-data-dir={other}"),
++            (301, f"{APP} --user-data-dir={folder}-2"),
++        ]
++
++        def tool(argv, **_):
++            if argv[0] == "pgrep":
++                pattern = re.compile(argv[2].replace("[[:space:]]", r"\s"))
++                found = [(pid, c) for pid, c in rows if pattern.search(c)]
++                out = "".join(f"{pid}\n" for pid, _ in found)
++            else:
++                asked = {int(pid) for pid in argv[-1].split(",")}
++                out = "".join(f"{pid} {c}\n" for pid, c in rows if pid in asked)
++            return MagicMock(stdout=out, returncode=0)
++
++        monkeypatch.setattr(desktop, "_process_list", lambda: rows)
++        with patch.object(chromium.subprocess, "run", side_effect=tool):
++            pids = chromium.running_pids(folder, Platform.MACOS)
++            mains = chromium.main_pids(pids, Platform.MACOS)
++        assert pids == [200, 201]
++        assert mains == desktop.main_pids(folder) == [200]
++
++    def test_the_switch_a_window_is_started_with_on_windows_is_matched(self):
++        """``_start_windows`` passes ``--user-data-dir=<folder>`` unquoted in
++        an argument list; the process's command line then holds it bare, or
++        quoted when the path has a space."""
++        folder = PureWindowsPath("C:\\Users\\me\\.claude-swap-backup\\desktop\\a_x.com-0123abcd")
++        script = chromium._windows_dir_pattern(folder)
++        head, _, body = script.partition("; $p = ")
++        parts = [part.strip() for part in body.rstrip("; ").split(" + ")]
++        pattern = re.compile("".join(
++            re.escape(str(folder)) if part == "$d" else part.strip("'") for part in parts
++        ))
++        exe = "C:\\Users\\me\\AppData\\Local\\AnthropicClaude\\app-1\\claude.exe"
++        assert pattern.search(f'"{exe}" --user-data-dir={folder}')
++        assert pattern.search(f'"{exe}" "--user-data-dir={folder}" --flag')
++        assert not pattern.search(f'"{exe}" --user-data-dir={folder}2')
++
++
++class TestQuit:
++    def test_quit_reports_closed_and_not_open(self, manager, capsys):
++        with patch.object(dm, "quit_instance", side_effect=[True, False]) as quit:
++            assert manager.quit(["1", "2"]) == 0
++        assert [c.args[0] for c in quit.call_args_list] == [
++            manager.data_dir("1"), manager.data_dir("2"),
++        ]
++        out = _plain(capsys.readouterr().out)
++        assert "1. account1@example.com closed" in out
++        assert "2. account2@example.com not open" in out
++
++    def test_quit_all_also_closes_a_window_on_a_folder_without_an_account(
++        self, manager, capsys
++    ):
++        """``purge`` refuses on any open folder, so ``--quit --all`` must
++        reach one whose account is gone."""
++        names = {manager.data_dir("1").name, "gone_example.com-00000000"}
++        with patch.object(desktop, "open_folders", return_value=names), \
++             patch.object(dm, "quit_instance", return_value=True) as quit:
++            assert manager.quit([], all_accounts=True) == 0
++        assert [c.args[0].name for c in quit.call_args_list] == [
++            manager.data_dir("1").name, manager.data_dir("2").name,
++            "gone_example.com-00000000",
++        ]
++        assert "gone_example.com-00000000 closed (no account slot)" in _plain(
++            capsys.readouterr().out
++        )
++
++    def test_quit_all_when_the_open_folders_cannot_be_told(self, manager):
++        with patch.object(desktop, "open_folders", return_value=None), \
++             patch.object(dm, "quit_instance", return_value=False) as quit:
++            assert manager.quit([], all_accounts=True) == 0
++        assert quit.call_count == 2
++
++    def test_unknown_account_fails_the_quit(self, manager, capsys):
++        with patch.object(dm, "quit_instance", return_value=True):
++            assert manager.quit(["nobody@example.com", "1"]) == 1
++        captured = capsys.readouterr()
++        assert "nobody@example.com" in _plain(captured.err)
++        assert "1. account1@example.com closed" in _plain(captured.out)
++
++
++class TestRestart:
++    def test_restart_closes_waits_and_reopens(self, manager):
++        calls = []
++        with patch.object(dm, "quit_instance", side_effect=lambda d, **_: calls.append("quit") or True), \
++             patch.object(dm, "wait_closed", side_effect=lambda d, **_: calls.append("wait") or True):
++            assert manager.restart(["1"], lambda n: calls.append(f"open {n}") or 0) == 0
++        assert calls == ["quit", "wait", "open 1"]
++
++    def test_restart_opens_a_window_that_was_closed(self, manager):
++        opened = []
++        with patch.object(dm, "quit_instance", return_value=False):
++            assert manager.restart(["1"], lambda n: opened.append(n) or 0) == 0
++        assert opened == ["1"]
++
++    def test_a_window_that_does_not_reopen_fails_the_restart(self, manager):
++        with patch.object(dm, "quit_instance", return_value=False):
++            assert manager.restart(["1", "2"], lambda n: int(n == "1")) == 1
++
++    def test_restart_does_not_reopen_a_window_that_is_still_closing(self, manager):
++        failures, opened = [], []
++        with patch.object(dm, "quit_instance", return_value=True), \
++             patch.object(dm, "wait_closed", return_value=False):
++            code = manager.restart(
++                ["1"], lambda n: opened.append(n) or 0, report=failures.append
++            )
++        assert code == 1 and opened == []
++        assert failures == ["  1. account1@example.com: its window is still closing; not reopened"]
++
++    def test_restart_all_reopens_only_the_windows_that_were_open(self, manager):
++        opened = []
++        with patch.object(dm, "quit_instance", side_effect=[True, False]), \
++             patch.object(dm, "wait_closed", return_value=True):
++            assert manager.restart([], lambda n: opened.append(n) or 0, True) == 0
++        assert opened == ["1"]
++
++
++class TestCli:
++    @pytest.fixture(autouse=True)
++    def supported(self, monkeypatch):
++        monkeypatch.setattr(desktop, "supported", lambda: True)
++
++    def test_dispatched_from_main(self, temp_home):
++        with patch("sys.argv", ["cswap", "desktop", "--all"]), \
++             patch.object(cli, "_desktop_windows_command") as command:
++            cli.main()
++        command.assert_called_once_with(["--all"])
++
++    @pytest.mark.parametrize("argv", [[], ["2"], ["2", "--delete"], ["2", "--debug"]])
++    def test_one_window_is_the_single_window_commands(self, temp_home, argv):
++        with patch.object(cli, "_desktop_command") as one, \
++             patch.object(cli, "_desktop_open_each") as several:
++            cli._desktop_windows_command(argv)
++        one.assert_called_once_with(argv)
++        several.assert_not_called()
++
++    def test_several_accounts_each_open_the_way_one_does(self, switcher, capsys):
++        with patch.object(desktop, "open_window", return_value=OPENED) as opened:
++            cli._desktop_windows_command(["1", "account2@example.com"])
++        assert [c.args[0] for c in opened.call_args_list] == [
++            desktop.profile_dir(switcher.backup_dir, "account1@example.com", ""),
++            desktop.profile_dir(switcher.backup_dir, "account2@example.com", ""),
++        ]
++        out = _plain(capsys.readouterr().out)
++        assert "Account-1 (account1@example.com)" in out
++        assert "Account-2 (account2@example.com)" in out
++
++    def test_all_opens_every_account_once(self, switcher):
++        with patch.object(desktop, "open_window", return_value=OPENED) as opened:
++            cli._desktop_windows_command(["--all"])
++        assert [c.args[0].name for c in opened.call_args_list] == [
++            desktop.profile_name("account1@example.com", ""),
++            desktop.profile_name("account2@example.com", ""),
++        ]
++
++    def test_all_with_no_accounts(self, temp_home, capsys):
++        with patch.object(desktop, "open_window") as opened:
++            cli._desktop_windows_command(["--all"])
++        opened.assert_not_called()
++        assert "No accounts are managed yet" in _plain(capsys.readouterr().out)
++
++    def test_one_account_that_fails_does_not_stop_the_rest(self, switcher, capsys):
++        with patch.object(
++            desktop, "open_window",
++            side_effect=[desktop.DesktopError("Could not start Claude Desktop"), OPENED],
++        ) as opened:
++            with pytest.raises(SystemExit) as exc:
++                cli._desktop_windows_command(["1", "nobody@example.com", "2"])
++        assert exc.value.code == 1
++        assert opened.call_count == 2
++        captured = capsys.readouterr()
++        assert "Could not start Claude Desktop" in _plain(captured.err)
++        assert "nobody@example.com" in _plain(captured.err)
++        assert "Account-2 (account2@example.com)" in _plain(captured.out)
++
++    def test_an_interrupt_stops_the_remaining_windows(self, switcher):
++        with patch.object(
++            desktop, "open_window", side_effect=KeyboardInterrupt
++        ) as opened:
++            with pytest.raises(SystemExit) as exc:
++                cli._desktop_windows_command(["1", "2"])
++        assert exc.value.code == 130
++        assert opened.call_count == 1
++
++    def test_quit_and_restart_route_to_the_manager(self, switcher):
++        with patch.object(DesktopManager, "quit", return_value=0) as quit, \
++             patch.object(DesktopManager, "restart", return_value=1) as restart:
++            cli._desktop_windows_command(["--quit", "2"])
++            with pytest.raises(SystemExit) as exc:
++                cli._desktop_windows_command(["--restart", "--all"])
++        quit.assert_called_once_with(["2"], False)
++        assert restart.call_args.args[0] == [] and restart.call_args.args[2] is True
++        assert exc.value.code == 1
++
++    def test_restart_reopens_through_the_single_window_command(self, switcher):
++        with patch.object(dm, "quit_instance", return_value=True), \
++             patch.object(dm, "wait_closed", return_value=True), \
++             patch.object(desktop, "open_window", return_value=OPENED) as opened:
++            cli._desktop_windows_command(["--restart", "2"])
++        opened.assert_called_once_with(
++            desktop.profile_dir(switcher.backup_dir, "account2@example.com", "")
++        )
++
++    @pytest.mark.parametrize("argv, message", [
++        (["--quit"], "--quit needs an account or --all"),
++        (["--restart"], "--restart needs an account or --all"),
++        (["--quit", "--restart", "1"], "exclusive"),
++        (["--all", "1"], "--all takes no accounts"),
++        (["--delete", "1", "2"], "--delete takes one account"),
++        (["--delete", "--all"], "--delete takes one account"),
++    ])
++    def test_usage_errors(self, temp_home, capsys, argv, message):
++        with pytest.raises(SystemExit) as exc:
++            cli._desktop_windows_command(argv)
++        assert exc.value.code == 2
++        assert message in capsys.readouterr().err
++
++    def test_another_platform_is_refused(self, temp_home, capsys, monkeypatch):
++        monkeypatch.setattr(desktop, "supported", lambda: False)
++        with pytest.raises(SystemExit) as exc:
++            cli._desktop_windows_command(["--all"])
++        assert exc.value.code == 1
++        assert "macOS and Windows only" in _plain(capsys.readouterr().err)
++
++    def test_an_error_while_closing_exits_one(self, temp_home, capsys):
++        with patch.object(
++            DesktopManager, "quit", side_effect=desktop.DesktopError("cannot list")
++        ):
++            with pytest.raises(SystemExit) as exc:
++                cli._desktop_windows_command(["--quit", "--all"])
++        assert exc.value.code == 1
++        assert "cannot list" in _plain(capsys.readouterr().err)
++
++    def test_listed_in_help(self, temp_home, capsys):
++        with patch("sys.argv", ["cswap", "--help"]):
++            with pytest.raises(SystemExit):
++                cli.main()
++        out = capsys.readouterr().out
++        assert "desktop --all" in out and "desktop --quit" in out
++        assert "desktop --restart" in out

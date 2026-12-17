@@ -5,7 +5,8 @@ Subject: feat: open Chrome as a stored account so Claude in Chrome follows it
 
 `cswap switch` moves Claude Code to another account, but the Claude in
 Chrome extension keeps acting as whoever it was signed in as (upstream
-in the credential store; the extension runs its own OAuth flow with its
+issue #256). The two never share a credential. Claude Code holds an OAuth
+pair in the credential store; the extension runs its own OAuth flow with its
 own client id and keeps its tokens in its own extension storage, using
 the claude.ai web session only to re-authenticate silently after a
 browser restart. Nothing outside the extension can switch its account,
@@ -64,7 +65,7 @@ launch with the same `--user-data-dir` hands its URLs to the running
 browser and exits; opening an account that is already open therefore
 brings its browser forward through the same launch, on every platform.
 The profile is found again by the exact `--user-data-dir=<dir>` token
-on the command line, with the process helpers shared with desktop.py;
+on the command line, with the process helpers in chromium.py;
 `--quit` sends TERM, then KILL after a timeout; a bare `cswap chrome`
 lists which accounts have a browser open. `--no-first-run
 --no-default-browser-check` keep Chrome's welcome flow and
@@ -82,20 +83,31 @@ copy always comes from the stock Google Chrome profile.
 Removing an account refuses while its browser is open and otherwise
 deletes the profile with the slot, and `purge` refuses while any browser
 is open and lists the profiles it removes, the same way both treat
-session and desktop profiles.
+session profiles.
 
 `swap` and `move` take the profile along to the account's new slot
-number, the same way and under the same rules as the desktop profile:
-refused while the browser is open, and all or nothing across both apps,
-so a Chrome profile that cannot be renamed puts the desktop one back. The
-moved profile takes its new slot's window colour and keeps its name.
+number: refused while the browser is open, and all or nothing, so a swap
+or move that fails puts the profile back. The moved profile takes its new
+slot's window colour and keeps its name.
 
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 1f84bfbf1e9799d358ea4cdb8d2d2aba211f3a1a..d57eef092d8a8811b00604db197e4650b988fa8c 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -26,6 +26,7 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
+ - `session.py`: `SessionManager`, behind `cswap run`. `mappings.py` maps a directory to an account.
+ - `signin.py`: runs Claude Code's own sign-in in a scratch profile for `cswap login` and returns what it stored.
+ - `desktop.py`: behind `cswap desktop`. Starts a copy of the Claude Desktop app per account on a data folder of its own and finds the running ones.
++- `chrome.py`: behind `cswap chrome`. Opens Chrome per account on a profile folder of its own. `chromium.py` finds and ends the processes of an app started on a data folder of its own.
+ - `usage_store.py`: `UsageStore`, the per-account usage table. `poll_policy.py` holds every polling number. `snapshot_source.py` is the read path for dashboards.
+ - `oauth.py`: the token, usage and profile endpoints, the header probe, and the formatting of reset times. `subscription.py` reads the plan label; `pace.py` computes the weekly pace marker.
+ - `transfer.py`: export and import. `settings.py`: `settings.json`. `migrations.py`: one-time data migrations. `update_check.py`: the PyPI version check.
 diff --git a/src/claude_swap/chrome.py b/src/claude_swap/chrome.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..0cba423ce2136716a1984288716d8072eb94261a
+index 0000000000000000000000000000000000000000..6c412ebd9808329fefa7d442b45f3d9c46e19b59
 --- /dev/null
 +++ b/src/claude_swap/chrome.py
-@@ -0,0 +1,957 @@
+@@ -0,0 +1,955 @@
 +"""Chrome with Claude in Chrome, one browser profile per stored account.
 +
 +``cswap switch`` moves Claude Code to another account, but the Claude in
@@ -120,8 +132,7 @@ index 0000000000000000000000000000000000000000..0cba423ce2136716a1984288716d8072
 +launch with the same ``--user-data-dir`` hands its URLs to the running
 +browser and exits: that is how an open account is brought forward. The
 +profile is found again by the exact ``--user-data-dir=<dir>`` token on the
-+command line, the same way ``cswap desktop`` finds Claude Desktop windows;
-+the process helpers are shared with that module. The extension runs in
++command line (``chromium.py``). The extension runs in
 +any Chromium browser, so ``chrome.appPath`` may point at Edge, Brave or
 +Chromium instead of Chrome.
 +"""
@@ -138,7 +149,7 @@ index 0000000000000000000000000000000000000000..0cba423ce2136716a1984288716d8072
 +from pathlib import Path
 +from typing import TYPE_CHECKING
 +
-+from claude_swap.desktop import (
++from claude_swap.chromium import (
 +    USER_DATA_FLAG,
 +    quit_instance,
 +    relocate_profile_dirs,
@@ -211,9 +222,8 @@ index 0000000000000000000000000000000000000000..0cba423ce2136716a1984288716d8072
 +def chrome_dir_for(backup_dir: Path, account_num: str, email: str) -> Path:
 +    """Profile directory Chrome is opened against for an account.
 +
-+    Same ``<num>-<slug>`` naming as session and desktop profiles, under
-+    ``chrome/``, so the three never collide and ``purge`` sweeps them all
-+    with the backup root.
++    Same ``<num>-<slug>`` naming as session profiles, under ``chrome/``, so
++    the two never collide and ``purge`` sweeps both with the backup root.
 +    """
 +    return backup_dir / CHROME_DIRNAME / f"{account_num}-{slugify_email(email)}"
 +
@@ -1053,11 +1063,358 @@ index 0000000000000000000000000000000000000000..0cba423ce2136716a1984288716d8072
 +        path.mkdir(parents=True, exist_ok=True)
 +        if sys.platform != "win32":
 +            os.chmod(path, 0o700)
+diff --git a/src/claude_swap/chromium.py b/src/claude_swap/chromium.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..88507c3a6c615ac995049b04036769438e5f3823
+--- /dev/null
++++ b/src/claude_swap/chromium.py
+@@ -0,0 +1,341 @@
++"""Processes of a Chromium-based app that runs on a data folder of its own.
++
++Chrome and Claude Desktop (Electron) both take ``--user-data-dir=<dir>``:
++a copy started with it keeps its state in that folder, and every process of
++that copy carries the argument on its command line. That argument is how a
++copy is found here, and how it is told from the copy on the app's stock
++profile, whose main process carries none.
++
++``chrome.py`` finds and closes each account's browser through this module
++and moves a profile folder that is named after a slot number.
++"""
++
++from __future__ import annotations
++
++import os
++import re
++import subprocess
++import time
++from collections.abc import Callable
++from pathlib import Path
++
++from claude_swap.exceptions import SessionError
++from claude_swap.models import Platform
++
++USER_DATA_FLAG = "--user-data-dir"
++# On every process Chromium starts for itself, never on the main one.
++_CHILD_TYPE_FLAG = " --type="
++QUIT_TIMEOUT_S = 5.0
++# Where a profile waits between its old slot's name and its new one.
++RELOCATING_SUFFIX = ".relocating"
++
++
++def stock_instance_running(
++    app: Path, platform: Platform | None = None, *, strict: bool = False
++) -> bool:
++    """Is ``app`` open on its stock profile: the app's main process
++    started with no ``--user-data-dir``? Best effort, POSIX only: False on
++    Windows and when the process listing fails. A caller for whom not
++    knowing must not read as closed passes ``strict`` and gets a
++    ``SessionError`` in both cases instead.
++
++    Only the main process counts. An instance on another profile also runs
++    programs from inside the app that never carry the flag (the crash
++    handler, the wrapper around each Claude Code session), and so does
++    whoever else starts one (Chrome, for the app's native messaging host).
++    """
++    return bool(stock_pids(app, platform, strict=strict))
++
++
++def stock_pids(
++    app: Path, platform: Platform | None = None, *, strict: bool = False
++) -> list[int]:
++    """PIDs of ``app``'s main processes on the stock profile, as
++    ``stock_instance_running`` finds them."""
++    platform = platform or Platform.detect()
++    try:
++        if platform == Platform.WINDOWS:
++            raise OSError("no check for the stock app on Windows")
++        proc = subprocess.run(
++            ["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=10,
++        )
++        if strict and proc.returncode != 0:
++            raise OSError((proc.stderr or "").strip() or f"exit status {proc.returncode}")
++    except (OSError, subprocess.TimeoutExpired) as exc:
++        if strict:
++            raise SessionError(
++                f"Could not tell whether {app.stem} is open on its own profile ({exc})."
++            ) from exc
++        return []
++    found = []
++    for line in proc.stdout.splitlines():
++        parts = line.strip().split(None, 1)
++        if (
++            len(parts) == 2 and parts[0].isdigit()
++            and _is_main_process(parts[1], app) and USER_DATA_FLAG not in parts[1]
++        ):
++            found.append(int(parts[0]))
++    return found
++
++
++def _is_main_process(command: str, app: Path) -> bool:
++    """Is the command line that of ``app``'s main process?
++
++    A macOS bundle keeps its main executable, and nothing else, in
++    ``Contents/MacOS``; anywhere else ``app`` is the executable itself.
++    Chromium starts its helpers from the same executable on Linux, always
++    with a ``--type=``, which the main process never has.
++    """
++    if _CHILD_TYPE_FLAG in command:
++        return False
++    if app.suffix == ".app":
++        return command.startswith(f"{app}/Contents/MacOS/")
++    exe = str(app)
++    return command == exe or command.startswith(exe + " ")
++
++
++def _user_data_arg(data_dir: Path) -> str:
++    return f"{USER_DATA_FLAG}={data_dir}"
++
++
++def _windows_dir_pattern(directory: Path) -> str:
++    """PowerShell that sets ``$p`` to the regex finding a command line
++    whose ``--user-data-dir`` is exactly ``directory``.
++
++    A process carries the directory in one of three forms: the bare
++    argument ``--user-data-dir=<dir>``, which ends at whitespace or the end
++    of the line; the argument quoted whole, ``"--user-data-dir=<dir>"``,
++    as Windows writes one that holds a space; and ``--user-data-dir="<dir>"``,
++    which every helper but the crash handler writes, space or not (Claude
++    Desktop 18.35363.2, the MSIX package). A quoted form ends at its
++    quote, and the bare one does not start inside a quoted argument, so
++    ``2-a`` matches neither ``2-ab`` nor ``2-a b``. The quote is ``\\x22``
++    in the regex: a literal ``"`` would have to survive the trip through
++    ``powershell.exe``'s own argument parsing.
++    """
++    literal = str(directory).replace("'", "''")
++    flag = USER_DATA_FLAG
++    return (
++        f"$d = [regex]::Escape('{literal}'); "
++        f"$p = '(^|\\s){flag}=' + $d + '(\\s|$)|\\x22{flag}=' + $d + '\\x22|"
++        f"{flag}=\\x22' + $d + '\\x22'; "
++    )
++
++
++def running_pids(
++    data_dir: Path, platform: Platform | None = None, *, strict: bool = False
++) -> list[int]:
++    """PIDs of the Claude processes bound to exactly ``data_dir``.
++
++    Matches the whole ``--user-data-dir=<dir>`` token, terminated by
++    whitespace or the end of the command line, so ``2-a`` never matches
++    ``2-ab``; helpers inherit the flag, so one window is several PIDs.
++    On Windows most of them quote the directory (``_windows_dir_pattern``).
++    The pattern is POSIX ERE for ``pgrep``: ``[[:space:]]``, not ``\\s``,
++    which BSD ``pgrep`` (macOS) does not understand and never matches.
++    Empty on every failure: not knowing reads as "not running", which only
++    ever costs a second window, never a lost one. A caller about to delete
++    the profile passes ``strict``: there not knowing must not read as
++    closed, so a failed check raises ``SessionError`` instead.
++    """
++    platform = platform or Platform.detect()
++    me = os.getpid()
++    try:
++        if platform == Platform.WINDOWS:
++            proc = _windows_matching_pids(data_dir)
++            failed = proc.returncode != 0
++        else:
++            pattern = re.escape(_user_data_arg(data_dir)) + r"([[:space:]]|$)"
++            proc = subprocess.run(
++                ["pgrep", "-f", pattern],
++                capture_output=True, text=True, timeout=10,
++            )
++            # pgrep: 0 matched, 1 matched nothing, anything else failed.
++            failed = proc.returncode not in (0, 1)
++        if failed and strict:
++            detail = (proc.stderr or "").strip() or f"exit status {proc.returncode}"
++            raise OSError(detail)
++        out = proc.stdout
++    except (OSError, subprocess.TimeoutExpired) as exc:
++        if strict:
++            raise SessionError(
++                f"Could not tell whether anything still runs on {data_dir} "
++                f"({exc}); refusing to remove it."
++            ) from exc
++        return []
++    pids = []
++    for token in out.split():
++        try:
++            pid = int(token)
++        except ValueError:
++            continue
++        if pid != me:
++            pids.append(pid)
++    return pids
++
++
++def _windows_matching_pids(data_dir: Path) -> subprocess.CompletedProcess:
++    """The CIM query listing, one per line on stdout, the PIDs whose
++    command line carries ``--user-data-dir=<data_dir>`` as a whole token
++    (``_windows_dir_pattern``): the main process and the crash handler as
++    the argument was given, 5 of a window's 7 processes with the directory
++    quoted (Claude Desktop 18.35363.2, the MSIX package).
++
++    The PowerShell running the query carries the directory in its own
++    command line, so it skips ``$PID`` or every account would always read
++    as open.
++    """
++    script = (
++        _windows_dir_pattern(data_dir) +
++        "Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID "
++        "-and $_.CommandLine -ne $null -and $_.CommandLine -cmatch $p } "
++        "| ForEach-Object { $_.ProcessId }"
++    )
++    return subprocess.run(
++        ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
++        capture_output=True, text=True, timeout=20,
++    )
++
++
++def quit_instance(
++    data_dir: Path, timeout: float = QUIT_TIMEOUT_S, platform: Platform | None = None,
++    pids_of: Callable[[], list[int]] | None = None,
++) -> bool:
++    """Ask the account's window to quit, then force it once ``timeout`` passes.
++
++    The polite signal goes to the browser process only: Electron and Chrome
++    both shut down cleanly on TERM, taking their helpers with them, but a
++    helper killed underneath them counts as a crash and the next start
++    opens with a restore bar. Only the forced round hits every process.
++    Returns True when something was running. ``pids_of`` replaces the
++    lookup by ``--user-data-dir``, for the stock profile. On Windows the
++    polite round is ``taskkill /T`` without ``/F``, which left every
++    process of a window running for the 12 seconds it was watched, so
++    there the forced round is what closes it (Claude Desktop 18.35363.2,
++    the MSIX package).
++    """
++    platform = platform or Platform.detect()
++    pids_of = pids_of or (lambda: running_pids(data_dir, platform))
++    pids = pids_of()
++    if not pids:
++        return False
++    _signal(main_pids(pids, platform) or pids, force=False, platform=platform)
++    deadline = time.monotonic() + timeout
++    while pids_of():
++        if time.monotonic() >= deadline:
++            _signal(pids_of(), force=True, platform=platform)
++            break
++        time.sleep(0.2)
++    return True
++
++
++def wait_closed(
++    data_dir: Path, timeout: float = QUIT_TIMEOUT_S, platform: Platform | None = None,
++    pids_of: Callable[[], list[int]] | None = None,
++) -> bool:
++    """Wait until nothing runs on ``data_dir``; False when something still
++    does after ``timeout``. ``quit_instance`` returns right after its forced
++    round, before those processes are gone. ``pids_of`` is the lookup
++    ``quit_instance`` was given."""
++    pids_of = pids_of or (lambda: running_pids(data_dir, platform))
++    deadline = time.monotonic() + timeout
++    while pids_of():
++        if time.monotonic() >= deadline:
++            return False
++        time.sleep(0.2)
++    return True
++
++
++def main_pids(pids: list[int], platform: Platform | None = None) -> list[int]:
++    """The browser processes among ``pids``: every helper carries a
++    ``--type=`` on its command line, the process that owns the window does
++    not. Empty when the command lines cannot be read."""
++    platform = platform or Platform.detect()
++    if not pids or platform == Platform.WINDOWS:
++        return []
++    try:
++        proc = subprocess.run(
++            ["ps", "-o", "pid=,command=", "-p", ",".join(map(str, pids))],
++            capture_output=True, text=True, timeout=10,
++        )
++    except (OSError, subprocess.TimeoutExpired):
++        return []
++    found = []
++    for line in proc.stdout.splitlines():
++        parts = line.strip().split(None, 1)
++        if len(parts) == 2 and "--type=" not in parts[1]:
++            try:
++                found.append(int(parts[0]))
++            except ValueError:
++                pass
++    return found
++
++
++def window_pid(data_dir: Path, platform: Platform | None = None) -> int | None:
++    """The process that owns the window bound to ``data_dir``, if one runs."""
++    found = main_pids(running_pids(data_dir, platform), platform)
++    return found[0] if found else None
++
++
++def _signal(pids: list[int], *, force: bool, platform: Platform) -> None:
++    for pid in pids:
++        try:
++            if platform == Platform.WINDOWS:
++                cmd = ["taskkill", "/PID", str(pid), "/T"] + (["/F"] if force else [])
++                subprocess.run(cmd, capture_output=True, timeout=10)
++            else:
++                import signal
++
++                os.kill(pid, signal.SIGKILL if force else signal.SIGTERM)
++        except (OSError, subprocess.TimeoutExpired):
++            pass
++
++
++def relocate_profile_dirs(moves: list[tuple[Path, Path]], what: str) -> None:
++    """Rename every ``(old, new)`` profile directory: all of them, or none.
++
++    A profile directory is named after its account's slot number, so
++    ``cswap swap`` and ``cswap move`` have to take it along. Left behind, it
++    would be deleted with the old slot's files, and the account would open
++    an empty profile under its new number. Two accounts that share an email
++    trade the same two paths, so every source is parked under a temporary
++    name before any of them takes its new one. A source that does not exist
++    is skipped: that account never opened a window.
++
++    Raises:
++        SessionError: a rename failed, a destination is already taken, or a
++            temporary name is left over from an interrupted move. The
++            renames already made are undone first.
++    """
++    done: list[tuple[Path, Path]] = []
++    try:
++        parked: list[tuple[Path, Path]] = []
++        for old, new in moves:
++            if not old.exists():
++                continue
++            temp = old.with_name(old.name + RELOCATING_SUFFIX)
++            if temp.exists():
++                raise FileExistsError(f"{temp} is left over from an interrupted move")
++            os.replace(old, temp)
++            done.append((old, temp))
++            parked.append((temp, new))
++        for temp, new in parked:
++            if new.exists():
++                raise FileExistsError(f"{new} already exists")
++            os.replace(temp, new)
++            done.append((temp, new))
++    except OSError as exc:
++        stranded = []
++        for before, after in reversed(done):
++            try:
++                os.replace(after, before)
++            except OSError:
++                stranded.append(str(after))
++        outcome = (
++            f"A profile is left at {', '.join(stranded)}."
++            if stranded else "Nothing was changed."
++        )
++        raise SessionError(
++            f"Could not move the {what} profile to its new slot: {exc}. {outcome}"
++        ) from exc
++
 diff --git a/src/claude_swap/cli.py b/src/claude_swap/cli.py
-index d7374bf7e39b2eeefceef5b549485142101385c3..619de11bc035e96f7f237100eac841f02c288c75 100644
+index 62fd509d4124d3fe264f49e24fe6b199c0bd41b8..327eae18bd75df481eac586acb7ac2aad374d4c3 100644
 --- a/src/claude_swap/cli.py
 +++ b/src/claude_swap/cli.py
-@@ -520,6 +520,126 @@ Examples:
+@@ -748,6 +748,126 @@ def _refresh_command(argv: list[str]) -> None:
          sys.exit(code)
  
  
@@ -1184,7 +1541,7 @@ index d7374bf7e39b2eeefceef5b549485142101385c3..619de11bc035e96f7f237100eac841f0
  def _unclaimed_command(argv: list[str]) -> None:
      """Handle `cswap unclaimed [--purge ID]` — inspect or drop a stash row.
  
-@@ -1595,6 +1715,9 @@ def main() -> None:
+@@ -2087,6 +2207,9 @@ def main() -> None:
      if argv and argv[0] == "desktop":
          _desktop_command(argv[1:])
          return
@@ -1194,10 +1551,10 @@ index d7374bf7e39b2eeefceef5b549485142101385c3..619de11bc035e96f7f237100eac841f0
      if argv and argv[0] == "alias":
          _alias_command(argv[1:])
          return
-@@ -1650,6 +1773,11 @@ Commands:
-   %(prog)s desktop --all              one Claude Desktop window per account
-   %(prog)s desktop --quit <num|email> close an account's Claude Desktop window
-   %(prog)s desktop                    which accounts have a window open
+@@ -2143,6 +2266,11 @@ Commands:
+   %(prog)s rc <num|email> [name]      Remote Control as an account
+   %(prog)s desktop <num|email>        Claude Desktop window for an account (macOS, Windows)
+   %(prog)s desktop                    list the Claude Desktop windows
 +  %(prog)s chrome <num|email ...>     open Chrome as an account, own profile + extension
 +  %(prog)s chrome --all               one Chrome profile per account
 +  %(prog)s chrome --quit <num|email>  close an account's Chrome profile
@@ -1206,15 +1563,15 @@ index d7374bf7e39b2eeefceef5b549485142101385c3..619de11bc035e96f7f237100eac841f0
    %(prog)s map <num|email> [path]     map a directory to an account
    %(prog)s map                        list directory mappings
    %(prog)s unmap [path]               remove a directory mapping
-@@ -1684,6 +1812,7 @@ Aliases: ls=list  rm=remove  update=upgrade""",
+@@ -2180,6 +2308,7 @@ Aliases: ls=list  rm=remove  update=upgrade""",
+   %(prog)s login 2 --browser                 # the default browser already holds account 2
    %(prog)s add-token sk-ant-oat01-... --email me@example.com
    %(prog)s run 2 -- --resume                 # forward args after '--' to claude
-   %(prog)s desktop 2                         # Claude Desktop signed in as account 2
 +  %(prog)s chrome 2                          # Chrome + Claude in Chrome as account 2
    %(prog)s auto --once                       # single auto-switch tick (cron-friendly)
    %(prog)s config set autoswitch.threshold 80
  
-@@ -2174,6 +2303,8 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
+@@ -2720,6 +2849,8 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
              if args.foreground or worker:
                  sys.exit(_menubar_foreground(switcher, service_pid, worker=worker))
              sys.exit(_menubar_start(args))
@@ -1224,22 +1581,22 @@ index d7374bf7e39b2eeefceef5b549485142101385c3..619de11bc035e96f7f237100eac841f0
          # In JSON mode keep stdout pure JSON: emit the structured error envelope
          # there (exit 1) instead of a red stderr line.
 diff --git a/src/claude_swap/settings.py b/src/claude_swap/settings.py
-index fabb7bb9211c75c10d4f5a39a9e879738bc37817..49adba9111125e106ee9d987606bb4d4d5ca7436 100644
+index b58c03949586bcecdbc2f01e678d7dffab1b7aa3..7ba429dad984af065df265ceea8865e5eebe4b57 100644
 --- a/src/claude_swap/settings.py
 +++ b/src/claude_swap/settings.py
 @@ -2,8 +2,8 @@
  
  One versioned JSON file for user-tunable claude-swap preferences, written
  atomically with the backup dir's 0600/0700 modes. v1 carries the
--``autoswitch``, ``ui``, ``run``, ``updates``, ``usage`` and ``desktop`` sections;
--other sections can be added additively.
-+``autoswitch``, ``ui``, ``run``, ``updates``, ``usage``, ``desktop`` and
+-``autoswitch``, ``claude``, ``ui``, ``run``, ``updates`` and ``usage`` sections; other sections can
+-be added additively.
++``autoswitch``, ``claude``, ``ui``, ``run``, ``updates``, ``usage`` and
 +``chrome`` sections; other sections can be added additively.
  Unknown keys (future fields, other tools' experiments) survive a round trip.
- 
- Reading is forgiving — a missing or corrupt file yields defaults with a logged
-@@ -148,6 +148,25 @@ class DesktopSettings:
-     share_sessions: bool = True
+ One key reaches outside the backup root: ``claude.disableAccountDialog`` is
+ also carried into Claude Code's own settings file when the user sets it (see
+@@ -163,6 +163,25 @@ class ClaudeSettings:
+     disable_account_dialog: bool = False
  
  
 +@dataclass(frozen=True)
@@ -1263,18 +1620,18 @@ index fabb7bb9211c75c10d4f5a39a9e879738bc37817..49adba9111125e106ee9d987606bb4d4
 +
  _SECTION_DEFAULT_SOURCES = {
      "autoswitch": AutoSwitchSettings,
-     "ui": UiSettings,
-@@ -155,6 +174,7 @@ _SECTION_DEFAULT_SOURCES = {
+     "claude": ClaudeSettings,
+@@ -170,6 +189,7 @@ _SECTION_DEFAULT_SOURCES = {
+     "run": RunSettings,
      "updates": UpdateSettings,
      "usage": UsageSettings,
-     "desktop": DesktopSettings,
 +    "chrome": ChromeSettings,
  }
  
  
-@@ -259,6 +279,18 @@ SETTING_SPECS: dict[str, SettingSpec] = {
-             "desktop", "shareSessions", "share_sessions", "bool",
-             help="cswap desktop shares the stock profile's local sessions with every account",
+@@ -274,6 +294,18 @@ SETTING_SPECS: dict[str, SettingSpec] = {
+             "usage", "requestLog", "request_log", "bool",
+             help="Log one line per usage request (slot, token tag, request id, cf-ray) to trace a 429 (opt-in)",
          ),
 +        SettingSpec(
 +            "chrome", "appPath", "app_path", "string",
@@ -1291,8 +1648,8 @@ index fabb7bb9211c75c10d4f5a39a9e879738bc37817..49adba9111125e106ee9d987606bb4d4
      )
  }
  
-@@ -591,6 +623,33 @@ def load_desktop_settings(backup_root: Path) -> DesktopSettings:
-     return DesktopSettings(app_path=app_path or None, share_sessions=share_sessions)
+@@ -771,6 +803,33 @@ def load_usage_settings(backup_root: Path) -> UsageSettings:
+     return UsageSettings(**values)
  
  
 +def load_chrome_settings(backup_root: Path) -> ChromeSettings:
@@ -1324,45 +1681,89 @@ index fabb7bb9211c75c10d4f5a39a9e879738bc37817..49adba9111125e106ee9d987606bb4d4
 +
  def save_settings(backup_root: Path, settings: AutoSwitchSettings) -> None:
      """Write the autoswitch section, preserving unknown keys and sections."""
-     path = settings_path(backup_root)
-@@ -766,6 +825,7 @@ def effective_settings(backup_root: Path) -> list[tuple[SettingSpec, object, boo
+     path = settings_write_path(backup_root)
+@@ -944,6 +1003,7 @@ def effective_settings(backup_root: Path) -> list[tuple[SettingSpec, object, boo
+         "run": load_run_settings(backup_root),
          "updates": load_update_settings(backup_root),
          "usage": load_usage_settings(backup_root),
-         "desktop": load_desktop_settings(backup_root),
 +        "chrome": load_chrome_settings(backup_root),
      }
      rows = []
      for spec in SETTING_SPECS.values():
 diff --git a/src/claude_swap/switcher.py b/src/claude_swap/switcher.py
-index b04208c3baa9d19e1e52c64e515f71712af29f79..4663369347d563a067dfd5444f933072eeb6a98b 100644
+index 4a2878660053bd915361eb07c7731399a10c58ba..4b4ce1d26e22c9c87abb42afc050aeeab9e643f8 100644
 --- a/src/claude_swap/switcher.py
 +++ b/src/claude_swap/switcher.py
-@@ -1086,7 +1086,7 @@ class ClaudeAccountSwitcher:
-     def _app_profile_managers(self) -> list:
-         """Whatever keeps a per-account app profile in a directory named
-         after the slot number, which swap and move therefore take along."""
--        return [self._desktop_manager()]
-+        return [self._desktop_manager(), self._chrome_manager()]
+@@ -1279,6 +1279,55 @@ class ClaudeAccountSwitcher:
+         """Pre-commit clear that raises when the key still reads non-empty."""
+         self._store.delete_account_credentials_strict(account_num, email)
  
-     def _ensure_app_profiles_closed(
-         self, account_num: str, email: str, action: str
-@@ -1147,9 +1147,12 @@ class ClaudeAccountSwitcher:
++    def _app_profile_managers(self) -> list:
++        """Whatever keeps a per-account app profile in a directory named
++        after the slot number, which swap and move therefore take along."""
++        return [self._chrome_manager()]
++
++    def _ensure_app_profiles_closed(
++        self, account_num: str, email: str, action: str
++    ) -> None:
++        """Refuse ``action`` while one of the account's app windows is open:
++        its profile directory is about to be renamed under it."""
++        for manager in self._app_profile_managers():
++            manager.ensure_closed(account_num, email, action)
++
++    def _relocate_app_profiles(
++        self, moves: list[tuple[str, str, str]], done: list
++    ) -> None:
++        """Take the app profiles of every ``(old slot, new slot, email)`` to
++        the new slot number.
++
++        Unlike a session profile, which ``setup_session`` rebuilds from the
++        relocated backups, an app profile holds a login nothing else has: one
++        that stays behind is deleted with the old slot's files. So a profile
++        that cannot be moved fails the swap or move instead of being skipped.
++        ``done`` collects the managers that finished, for
++        :meth:`_restore_app_profiles`.
++
++        Raises:
++            SessionError: a profile could not be moved; that manager's own
++                renames are already undone.
++        """
++        for manager in self._app_profile_managers():
++            manager.relocate_profiles(moves)
++            done.append(manager)
++
++    def _restore_app_profiles(
++        self, moves: list[tuple[str, str, str]], done: list
++    ) -> None:
++        """Put back what :meth:`_relocate_app_profiles` moved, best effort,
++        after a swap or move failed before its commit."""
++        back = [(new, old, email) for old, new, email in moves]
++        for manager in reversed(done):
++            try:
++                manager.relocate_profiles(back)
++            except SessionError as e:
++                self._logger.error(
++                    f"App profile not moved back after a failed swap/move: {e}"
++                )
++        done.clear()
++
+     def _delete_account_files(self, account_num: str, email: str) -> None:
+         """Delete all backup files for an account (credentials + config).
+ 
+@@ -1292,12 +1341,23 @@ class ClaudeAccountSwitcher:
+             SessionError: a live session-mode instance is using this account.
+         """
          self._ensure_no_live_session(account_num, email, "the operation")
-         desktop = self._desktop_manager()
-         desktop.ensure_closed(account_num, email, "the operation")
--        # The app profile goes first: it holds a login of its own, so one
 +        chrome = self._chrome_manager()
 +        chrome.ensure_closed(account_num, email, "the operation")
-+        # The app profiles go first: each holds a login of its own, so one
-         # that fails to delete must leave the account in place to retry.
-         desktop.delete_profile(account_num, email)
++        # The app profile goes first: it holds a login of its own, so one
++        # that fails to delete must leave the account in place to retry.
 +        chrome.delete_profile(account_num, email)
          self._delete_account_credentials(account_num, email)
          config_file = self.configs_dir / f".claude-config-{account_num}-{email}.json"
          if config_file.exists():
-@@ -1162,6 +1165,12 @@ class ClaudeAccountSwitcher:
- 
-         return DesktopManager(self)
+             config_file.unlink()
+         self._delete_session_profile(account_num, email)
  
 +    def _chrome_manager(self):
 +        """The account's Chrome browsers and profiles (see chrome.py)."""
@@ -1373,10 +1774,77 @@ index b04208c3baa9d19e1e52c64e515f71712af29f79..4663369347d563a067dfd5444f933072
      def _prune_mappings(self, email: str, org_uuid: str) -> None:
          """Drop directory mappings for an identity that no longer has a slot.
  
-@@ -8940,6 +8949,23 @@ class ClaudeAccountSwitcher:
-             if desktop_root.is_dir()
-             else []
-         )
+@@ -1600,6 +1660,8 @@ class ClaudeAccountSwitcher:
+         # under a running process.
+         self._ensure_no_live_session(num_a, email_a, "--swap-accounts")
+         self._ensure_no_live_session(num_b, email_b, "--swap-accounts")
++        self._ensure_app_profiles_closed(num_a, email_a, "--swap-accounts")
++        self._ensure_app_profiles_closed(num_b, email_b, "--swap-accounts")
+         self._ensure_no_refresh_in_flight(num_a, "--swap-accounts")
+         self._ensure_no_refresh_in_flight(num_b, "--swap-accounts")
+ 
+@@ -1623,6 +1685,8 @@ class ClaudeAccountSwitcher:
+         config_b = self._read_account_config(num_b, email_b)
+ 
+         staging: dict[str, Path] = {}
++        app_moves = [(num_a, num_b, email_a), (num_b, num_a, email_b)]
++        app_moved: list = []
+         try:
+             if email_a == email_b:
+                 # Same email: the two slots' backup keys fully overlap, so
+@@ -1638,6 +1702,7 @@ class ClaudeAccountSwitcher:
+             # accounts share an email the two paths swap directly, so stage the
+             # first through a temporary name.
+             self._swap_session_dirs(num_a, email_a, num_b, email_b)
++            self._relocate_app_profiles(app_moves, app_moved)
+ 
+             # Set each destination key to its owner's exact state: write
+             # material that exists, actively clear what doesn't. An empty
+@@ -1682,6 +1747,7 @@ class ClaudeAccountSwitcher:
+             # The commit point: _write_json's rename publishes the swap.
+             self._write_json(self.sequence_file, data)
+         except BaseException:
++            self._restore_app_profiles(app_moves, app_moved)
+             self._rollback_swap(
+                 num_a, email_a, creds_a, config_a,
+                 num_b, email_b, creds_b, config_b,
+@@ -2061,6 +2127,7 @@ class ClaudeAccountSwitcher:
+         # Relocating backups/session under a live session-mode claude would
+         # pull state out from under a running process.
+         self._ensure_no_live_session(num_src, email, "--move-account")
++        self._ensure_app_profiles_closed(num_src, email, "--move-account")
+         self._ensure_no_refresh_in_flight(num_src, "--move-account")
+ 
+         # Same as swap: the backup is what moves, and the profile's Keychain
+@@ -2079,6 +2146,8 @@ class ClaudeAccountSwitcher:
+ 
+         src_dir = self._session_dir(num_src, email)
+         dst_dir = self._session_dir(target, email)
++        app_moves = [(num_src, target, email)]
++        app_moved: list = []
+         try:
+             # Move the session profile to the account's new slot key, best
+             # effort: a profile that cannot be moved is pruned below with the
+@@ -2092,6 +2161,7 @@ class ClaudeAccountSwitcher:
+                     self._logger.warning(
+                         f"Session profile move skipped during move: {e}"
+                     )
++            self._relocate_app_profiles(app_moves, app_moved)
+ 
+             # Set the target key to the account's exact state: write material
+             # that exists, actively clear what doesn't — an unbacked account
+@@ -2126,6 +2196,7 @@ class ClaudeAccountSwitcher:
+             # Pre-commit failure: the records still point at num_src and its
+             # keys are untouched — drop any strays written under the target
+             # key and put the session profile back, best effort.
++            self._restore_app_profiles(app_moves, app_moved)
+             try:
+                 self._delete_account_credentials(target, email)
+                 self._delete_config_backup(target, email)
+@@ -10142,6 +10213,23 @@ class ClaudeAccountSwitcher:
+         desktop_dirs = sorted(
+             d.name for d in desktop_root.iterdir() if d.is_dir()
+         ) if desktop_root.is_dir() else []
 +        # And Chrome profiles: their cookie jar is the extension's login.
 +        chrome_live = self._chrome_manager().open_profile_dirs(strict=True)
 +        if chrome_live:
@@ -1397,30 +1865,31 @@ index b04208c3baa9d19e1e52c64e515f71712af29f79..4663369347d563a067dfd5444f933072
  
          warning("This will remove ALL claude-swap data from your system:")
          print(f"  - Backup directory: {self.backup_dir}")
-@@ -8979,6 +9005,8 @@ class ClaudeAccountSwitcher:
-             print(dimmed("    Copy them somewhere else first if you want them."))
-         if desktop_profiles:
-             print("  - All Claude Desktop profiles (each account's desktop login)")
-+        if chrome_profiles:
-+            print("  - All Chrome profiles (each account's claude.ai login and extension)")
-         print()
-         print(dimmed("Note: This does NOT affect your current Claude Code login."))
-         print()
-@@ -9055,6 +9083,8 @@ class ClaudeAccountSwitcher:
-             removed_items.append(
-                 f"Claude Desktop profiles: {', '.join(desktop_profiles)}"
+@@ -10158,6 +10246,8 @@ class ClaudeAccountSwitcher:
+                 "  - Claude Desktop folders (each window's sign-in and its "
+                 f"list of conversations): {', '.join(desktop_dirs)}"
              )
 +        if chrome_profiles:
-+            removed_items.append(f"Chrome profiles: {', '.join(chrome_profiles)}")
++            print("  - All Chrome profiles (each account's claude.ai login and extension)")
+         # The quarantine tree sits inside the backup dir, so rmtree below takes
+         # it with everything else. Every file in it is the losing half of a
+         # transcript collision that history migration deliberately refused to
+@@ -10264,6 +10354,9 @@ class ClaudeAccountSwitcher:
+                     f"Session profiles: {', '.join(d.name for d in session_dirs)}"
+                 )
  
-         # Remove backup directory
-         if self.backup_dir.exists():
++            if chrome_profiles:
++                removed_items.append(f"Chrome profiles: {', '.join(chrome_profiles)}")
++
+             # Remove backup directory
+             if self.backup_dir.exists():
+                 # Close log handlers before deleting (required on Windows)
 diff --git a/tests/test_chrome.py b/tests/test_chrome.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..af9d2915ce31ba7b6d1f1441bec2a8e62e5a018b
+index 0000000000000000000000000000000000000000..64738e6325628daec4127d5bee714ac2d9912295
 --- /dev/null
 +++ b/tests/test_chrome.py
-@@ -0,0 +1,546 @@
+@@ -0,0 +1,531 @@
 +"""``cswap chrome``: Chrome with Claude in Chrome, one profile per stored account.
 +
 +The extension works as whoever is signed in to claude.ai in the browser,
@@ -1493,7 +1962,7 @@ index 0000000000000000000000000000000000000000..af9d2915ce31ba7b6d1f1441bec2a8e6
 +
 +
 +class TestLayout:
-+    def test_profile_sits_beside_desktop_and_session_profiles(self, tmp_path):
++    def test_profile_sits_beside_session_profiles(self, tmp_path):
 +        d = chrome_dir_for(tmp_path, "2", "user@x.com")
 +        assert d == tmp_path / "chrome" / "2-user_x.com"
 +
@@ -1732,7 +2201,6 @@ index 0000000000000000000000000000000000000000..af9d2915ce31ba7b6d1f1441bec2a8e6
 +    def test_remove_refuses_while_the_browser_is_open(self, switcher):
 +        chrome_dir_for(switcher.backup_dir, "2", "account2@example.com").mkdir(parents=True)
 +        with patch.object(chrome, "running_pids", return_value=[12]), \
-+             patch("claude_swap.desktop.running_pids", return_value=[]), \
 +             patch.object(switcher, "_ensure_no_live_session"), \
 +             patch.object(switcher, "_delete_account_credentials") as creds:
 +            with pytest.raises(SessionError, match="Chrome is open .*--quit 2"):
@@ -1742,7 +2210,6 @@ index 0000000000000000000000000000000000000000..af9d2915ce31ba7b6d1f1441bec2a8e6
 +    def test_remove_checks_strictly_before_deleting(self, switcher):
 +        chrome_dir_for(switcher.backup_dir, "2", "account2@example.com").mkdir(parents=True)
 +        with patch.object(chrome, "running_pids", return_value=[]) as pids, \
-+             patch("claude_swap.desktop.running_pids", return_value=[]), \
 +             patch.object(switcher, "_ensure_no_live_session"), \
 +             patch.object(switcher, "_delete_account_credentials"):
 +            switcher._delete_account_files("2", "account2@example.com")
@@ -1752,7 +2219,6 @@ index 0000000000000000000000000000000000000000..af9d2915ce31ba7b6d1f1441bec2a8e6
 +        profile = chrome_dir_for(switcher.backup_dir, "2", "account2@example.com")
 +        profile.mkdir(parents=True)
 +        with patch.object(chrome, "running_pids", return_value=[]), \
-+             patch("claude_swap.desktop.running_pids", return_value=[]), \
 +             patch.object(chrome.shutil, "rmtree", side_effect=OSError("busy")), \
 +             patch.object(switcher, "_ensure_no_live_session"), \
 +             patch.object(switcher, "_delete_account_credentials") as creds:
@@ -1765,7 +2231,6 @@ index 0000000000000000000000000000000000000000..af9d2915ce31ba7b6d1f1441bec2a8e6
 +        (profile / "Default").mkdir(parents=True)
 +        (profile / "Default" / "Cookies").write_text("session")
 +        with patch.object(chrome, "running_pids", return_value=[]), \
-+             patch("claude_swap.desktop.running_pids", return_value=[]), \
 +             patch.object(switcher, "_ensure_no_live_session"), \
 +             patch.object(switcher, "_delete_account_credentials"):
 +            switcher._delete_account_files("2", "account2@example.com")
@@ -1823,26 +2288,17 @@ index 0000000000000000000000000000000000000000..af9d2915ce31ba7b6d1f1441bec2a8e6
 +        data = switcher._get_sequence_data()
 +        assert data["accounts"]["2"]["email"] == "account2@example.com"
 +
-+    def test_a_chrome_profile_that_will_not_move_puts_the_desktop_one_back(
++    def test_a_profile_that_will_not_move_leaves_the_account_at_its_slot(
 +        self, switcher
 +    ):
-+        """Desktop's profile moves first. When Chrome's then cannot, the move
-+        fails as a whole, so the account is not left with one profile under
-+        each number."""
-+        from claude_swap.desktop import desktop_dir_for
-+
 +        email = "account2@example.com"
-+        desktop_profile = desktop_dir_for(switcher.backup_dir, "2", email)
-+        desktop_profile.mkdir(parents=True)
-+        chrome_profile = chrome_dir_for(switcher.backup_dir, "2", email)
-+        chrome_profile.mkdir(parents=True)
++        profile = chrome_dir_for(switcher.backup_dir, "2", email)
++        profile.mkdir(parents=True)
 +        chrome_dir_for(switcher.backup_dir, "5", email).mkdir(parents=True)  # taken
-+        with patch.object(chrome, "running_pids", return_value=[]), \
-+             patch("claude_swap.desktop.running_pids", return_value=[]):
++        with patch.object(chrome, "running_pids", return_value=[]):
 +            with pytest.raises(SessionError, match="Could not move the Chrome profile"):
 +                switcher.move_account("2", "5")
-+        assert desktop_profile.is_dir() and chrome_profile.is_dir()
-+        assert not desktop_dir_for(switcher.backup_dir, "5", email).exists()
++        assert profile.is_dir()
 +        assert "2" in switcher._get_sequence_data()["accounts"]
 +
 +    def test_a_failed_swap_puts_both_profiles_and_their_colours_back(self, switcher):
@@ -1865,7 +2321,6 @@ index 0000000000000000000000000000000000000000..af9d2915ce31ba7b6d1f1441bec2a8e6
 +        profile = chrome_dir_for(switcher.backup_dir, "1", "account1@example.com")
 +        profile.mkdir(parents=True)
 +        with patch.object(chrome, "running_pids", return_value=[8]), \
-+             patch("claude_swap.desktop.running_pids", return_value=[]), \
 +             patch("builtins.input") as ask:
 +            with pytest.raises(SessionError, match="Chrome open .*--quit --all"):
 +                switcher.purge()
@@ -1875,7 +2330,6 @@ index 0000000000000000000000000000000000000000..af9d2915ce31ba7b6d1f1441bec2a8e6
 +        profile = chrome_dir_for(switcher.backup_dir, "1", "account1@example.com")
 +        profile.mkdir(parents=True)
 +        with patch.object(chrome, "running_pids", return_value=[]), \
-+             patch("claude_swap.desktop.running_pids", return_value=[]), \
 +             patch("builtins.input", return_value="y"):
 +            switcher.purge()
 +        out = _plain(capsys.readouterr().out)
@@ -2626,14 +3080,345 @@ index 0000000000000000000000000000000000000000..b8a3933ddd7dede02673a268b3ae51cc
 +        )
 +        s = load_chrome_settings(tmp_path)
 +        assert s.clone_stock_profile is True and s.follow_switch is False
+diff --git a/tests/test_chromium.py b/tests/test_chromium.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..961645b749f874ab0af614ef75d8e94527762238
+--- /dev/null
++++ b/tests/test_chromium.py
+@@ -0,0 +1,325 @@
++"""The processes of a Chromium-based app on a data folder of its own
++(``chromium.py``): finding them by ``--user-data-dir``, closing them, telling
++the copy on the stock profile apart, and moving a profile folder."""
++
++from __future__ import annotations
++
++import os
++import re
++import subprocess
++import sys
++from pathlib import Path, PurePosixPath, PureWindowsPath
++from unittest.mock import MagicMock, patch
++
++import pytest
++
++from claude_swap import chromium
++from claude_swap.exceptions import SessionError
++from claude_swap.models import Platform
++
++
++def _ps(text: str) -> str:
++    """``ps -axo pid=,command=`` output for the given command lines."""
++    return "".join(f"{i} {line}\n" for i, line in enumerate(text.splitlines(), 100))
++
++
++class TestRunningPids:
++    def test_drops_itself_and_noise(self, tmp_path):
++        with patch.object(chromium.subprocess, "run") as run, \
++             patch.object(chromium.os, "getpid", return_value=77):
++            run.return_value = MagicMock(stdout="77\n101\n102\nnoise\n")
++            pids = chromium.running_pids(tmp_path / "2-a", Platform.MACOS)
++        assert pids == [101, 102]
++
++    @pytest.mark.skipif(sys.platform == "win32", reason="pgrep is POSIX")
++    def test_matches_the_whole_token_through_the_real_pgrep(self, tmp_path):
++        """Run the pattern through the system ``pgrep``, not Python's ``re``:
++        the two dialects differ, and BSD ``pgrep`` (macOS) has no ``\\s``,
++        so a pattern that only ever met ``re`` matched nothing there."""
++        data_dir = tmp_path / "2-a"
++        sleeper = "import time; time.sleep(30)"
++        procs = [
++            subprocess.Popen(
++                [sys.executable, "-c", sleeper, f"--user-data-dir={dir_}", *rest],
++                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
++                stderr=subprocess.DEVNULL,
++            )
++            for dir_, rest in (
++                (data_dir, []),
++                (data_dir, ["--type=renderer"]),
++                (str(data_dir) + "b", []),
++            )
++        ]
++        try:
++            platform = Platform.MACOS if sys.platform == "darwin" else Platform.LINUX
++            found = chromium.running_pids(data_dir, platform)
++        finally:
++            for proc in procs:
++                proc.kill()
++                proc.wait()
++        assert sorted(found) == sorted(p.pid for p in procs[:2])
++
++    def test_unknowable_reads_as_not_running(self, tmp_path):
++        with patch.object(chromium.subprocess, "run", side_effect=OSError("no pgrep")):
++            assert chromium.running_pids(tmp_path, Platform.LINUX) == []
++
++    def test_strict_refuses_to_read_a_failed_check_as_closed(self, tmp_path):
++        with patch.object(chromium.subprocess, "run", side_effect=OSError("no pgrep")):
++            with pytest.raises(SessionError, match="Could not tell"):
++                chromium.running_pids(tmp_path, Platform.LINUX, strict=True)
++        with patch.object(chromium.subprocess, "run") as run:
++            run.return_value = MagicMock(stdout="", stderr="bad regex", returncode=2)
++            with pytest.raises(SessionError, match="bad regex"):
++                chromium.running_pids(tmp_path, Platform.LINUX, strict=True)
++            assert chromium.running_pids(tmp_path, Platform.LINUX) == []
++
++    def test_strict_accepts_pgrep_matching_nothing(self, tmp_path):
++        with patch.object(chromium.subprocess, "run") as run:
++            run.return_value = MagicMock(stdout="", stderr="", returncode=1)
++            assert chromium.running_pids(tmp_path, Platform.LINUX, strict=True) == []
++
++    def test_windows_asks_cim_for_the_command_line(self, tmp_path):
++        with patch.object(chromium.subprocess, "run") as run:
++            run.return_value = MagicMock(stdout="4242\r\n")
++            assert chromium.running_pids(tmp_path / "1-a", Platform.WINDOWS) == [4242]
++        argv = run.call_args.args[0]
++        assert argv[0] == "powershell"
++        script = argv[-1]
++        assert f"$d = [regex]::Escape('{tmp_path / '1-a'}'); " in script
++        # The query's own PowerShell carries the needle: it must skip itself.
++        assert "$_.ProcessId -ne $PID" in script
++        assert "-cmatch $p" in script
++        assert '"' not in script
++
++    @staticmethod
++    def _pattern(directory):
++        """The regex ``_windows_dir_pattern`` has PowerShell build."""
++        script = chromium._windows_dir_pattern(directory)
++        head, _, body = script.partition("; $p = ")
++        assert head == f"$d = [regex]::Escape('{directory}')"
++        parts = [part.strip() for part in body.rstrip("; ").split(" + ")]
++        return re.compile("".join(
++            re.escape(str(directory)) if part == "$d" else part.strip("'") for part in parts
++        ))
++
++    def test_windows_matches_the_forms_a_window_writes(self):
++        """The command lines of a window of Claude Desktop 18.35363.2 (the
++        MSIX package), on a profile path without a space and with one."""
++        exe = '"C:\\Program Files\\WindowsApps\\Claude_x\\app\\Claude.exe"'
++        plain = PureWindowsPath("C:\\Users\\live\\desktop\\2-a")
++        spaced = PureWindowsPath("C:\\Users\\live\\b k\\desktop\\2-a")
++        for directory in (plain, spaced):
++            bare = f"--user-data-dir={directory}"
++            given = f'"{bare}"' if " " in str(directory) else bare
++            pattern = self._pattern(directory)
++            for line in (
++                f"C:\\Users\\live\\claude-chromium.exe {given}",
++                f"{exe} --type=crashpad-handler {given} /prefetch:4",
++                f'{exe} --type=renderer --user-data-dir="{directory}" --lang=en',
++                f'{exe} --type=gpu-process --user-data-dir="{directory}"',
++            ):
++                assert pattern.search(line), line
++
++    def test_windows_matches_no_longer_directory(self):
++        """``2-a`` is neither ``2-ab`` nor ``2-a b``, however it is quoted."""
++        exe = "C:\\x\\Claude.exe"
++        directory = PureWindowsPath("C:\\Users\\live\\desktop\\2-a")
++        pattern = self._pattern(directory)
++        for line in (
++            f"{exe} --user-data-dir={directory}b",
++            f'{exe} --type=renderer --user-data-dir="{directory}b" --lang=en',
++            f'{exe} --type=renderer --user-data-dir="{directory} b" --lang=en',
++            f'{exe} "--user-data-dir={directory} b"',
++            f'{exe} --type=crashpad-handler "--user-data-dir={directory} b" /prefetch:4',
++        ):
++            assert not pattern.search(line), line
++
++    @pytest.mark.skipif(sys.platform != "win32", reason="CIM is Windows-only")
++    def test_matches_the_whole_token_through_the_real_cim(self, tmp_path):
++        """Run the query through the real PowerShell: it must not report
++        itself, whose command line carries the needle, nor ``2-ab`` or
++        ``2-a b``, and it must find the directory a helper quotes."""
++        data_dir = tmp_path / "2-a"
++        sleeper = "import time; time.sleep(30)"
++        # A venv's python.exe is a launcher that starts the base interpreter
++        # as a child with the same command line: start that one directly so
++        # each sleeper is one process.
++        python = getattr(sys, "_base_executable", None) or sys.executable
++        procs = [
++            subprocess.Popen(
++                [python, "-c", sleeper, f"--user-data-dir={dir_}", *rest],
++                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
++                stderr=subprocess.DEVNULL,
++            )
++            for dir_, rest in (
++                (data_dir, []),
++                (data_dir, ["--type=renderer"]),
++                (str(data_dir) + "b", []),
++            )
++        ]
++        # A string is the command line as written: the quotes stay where a
++        # helper puts them.
++        procs += [
++            subprocess.Popen(
++                f'"{python}" -c "{sleeper}" --type=gpu-process --user-data-dir="{dir_}" --x',
++                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
++                stderr=subprocess.DEVNULL,
++            )
++            for dir_ in (data_dir, str(data_dir) + "b", str(data_dir) + " b")
++        ]
++        procs.append(subprocess.Popen(
++            [python, "-c", sleeper, f"--user-data-dir={data_dir} b"],
++            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
++        ))
++        try:
++            found = chromium.running_pids(data_dir, Platform.WINDOWS)
++        finally:
++            for proc in procs:
++                proc.kill()
++                proc.wait()
++        assert sorted(found) == sorted(p.pid for p in (*procs[:2], procs[3]))
++
++
++class TestWindowPid:
++    def test_the_window_owner_among_the_profiles_processes(self, tmp_path):
++        ps = "  10 /x/Claude --user-data-dir=/p\n  11 /x/Helper --type=renderer --user-data-dir=/p\n"
++        with patch.object(chromium, "running_pids", return_value=[11, 10]), \
++             patch.object(chromium.subprocess, "run", return_value=MagicMock(stdout=ps)):
++            assert chromium.window_pid(tmp_path, Platform.MACOS) == 10
++
++    def test_none_when_the_profile_is_closed(self, tmp_path):
++        with patch.object(chromium, "running_pids", return_value=[]):
++            assert chromium.window_pid(tmp_path, Platform.MACOS) is None
++
++
++class TestQuit:
++    def test_term_goes_to_the_browser_process_only(self, tmp_path):
++        """Helpers carry ``--type=``; the one that does not owns the window."""
++        ps = "  10 /x/Claude --user-data-dir=/p\n  11 /x/Helper --type=renderer --user-data-dir=/p\n"
++        with patch.object(chromium.subprocess, "run", return_value=MagicMock(stdout=ps)):
++            assert chromium.main_pids([10, 11], Platform.MACOS) == [10]
++        with patch.object(chromium, "running_pids", side_effect=[[10, 11], []]), \
++             patch.object(chromium, "main_pids", return_value=[10]), \
++             patch.object(chromium, "_signal") as sig:
++            assert chromium.quit_instance(tmp_path, timeout=1, platform=Platform.MACOS)
++        assert sig.call_args_list[0].args[0] == [10]
++
++    def test_unknown_main_falls_back_to_every_pid(self, tmp_path):
++        with patch.object(chromium, "running_pids", side_effect=[[10, 11], []]), \
++             patch.object(chromium, "main_pids", return_value=[]), \
++             patch.object(chromium, "_signal") as sig:
++            chromium.quit_instance(tmp_path, timeout=1, platform=Platform.MACOS)
++        assert sig.call_args_list[0].args[0] == [10, 11]
++
++    def test_nothing_running_is_a_noop(self, tmp_path):
++        with patch.object(chromium, "running_pids", return_value=[]), \
++             patch.object(chromium, "_signal") as sig:
++            assert chromium.quit_instance(tmp_path, platform=Platform.MACOS) is False
++        sig.assert_not_called()
++
++    def test_term_then_kill_after_the_timeout(self, tmp_path):
++        clock = iter([0.0, 0.1, 10.0, 10.0])
++        with patch.object(chromium, "running_pids", return_value=[5]), \
++             patch.object(chromium, "_signal") as sig, \
++             patch.object(chromium.time, "monotonic", side_effect=clock), \
++             patch.object(chromium.time, "sleep"):
++            assert chromium.quit_instance(tmp_path, timeout=5, platform=Platform.MACOS)
++        forces = [c.kwargs["force"] for c in sig.call_args_list]
++        assert forces == [False, True]
++
++    def test_term_alone_when_the_window_leaves(self, tmp_path):
++        with patch.object(chromium, "running_pids", side_effect=[[5], []]), \
++             patch.object(chromium, "_signal") as sig:
++            assert chromium.quit_instance(tmp_path, platform=Platform.MACOS)
++        assert [c.kwargs["force"] for c in sig.call_args_list] == [False]
++
++
++class TestWaitClosed:
++    def test_wait_closed_gives_up_after_the_timeout(self, tmp_path):
++        with patch.object(chromium, "running_pids", side_effect=[[5], []]), \
++             patch.object(chromium.time, "sleep"):
++            assert chromium.wait_closed(tmp_path, platform=Platform.MACOS)
++        with patch.object(chromium, "running_pids", return_value=[5]), \
++             patch.object(chromium.time, "sleep"):
++            assert not chromium.wait_closed(tmp_path, timeout=0, platform=Platform.MACOS)
++
++
++class TestStockInstance:
++    def test_stock_instance_is_the_binary_without_a_profile_flag(self, tmp_path):
++        app = PurePosixPath("/Applications/Claude.app")
++        both = (
++            "/Applications/Claude.app/Contents/MacOS/Claude --user-data-dir=/x/1-a\n"
++            "/Applications/Claude.app/Contents/MacOS/Claude\n"
++        )
++        with patch.object(chromium.subprocess, "run") as run:
++            run.return_value = MagicMock(stdout=_ps(both))
++            assert chromium.stock_instance_running(app, Platform.MACOS)
++            run.return_value = MagicMock(stdout=_ps(both.splitlines()[0]))
++            assert not chromium.stock_instance_running(app, Platform.MACOS)
++        assert run.call_args.args[0][:2] == ["ps", "-axo"]
++
++    def test_strict_stock_check_refuses_to_read_a_failed_listing_as_closed(self):
++        app = PurePosixPath("/Applications/Claude.app")
++        with patch.object(chromium.subprocess, "run") as run:
++            run.return_value = MagicMock(stdout="", stderr="", returncode=1)
++            assert not chromium.stock_instance_running(app, Platform.MACOS)
++            with pytest.raises(SessionError, match="exit status 1"):
++                chromium.stock_instance_running(app, Platform.MACOS, strict=True)
++            run.side_effect = subprocess.TimeoutExpired("ps", 10)
++            assert not chromium.stock_instance_running(app, Platform.MACOS)
++            with pytest.raises(SessionError):
++                chromium.stock_instance_running(app, Platform.MACOS, strict=True)
++            run.side_effect = None
++            run.return_value = MagicMock(stdout="", returncode=0)
++            assert not chromium.stock_instance_running(app, Platform.MACOS, strict=True)
++        assert not chromium.stock_instance_running(app, Platform.WINDOWS)
++        with pytest.raises(SessionError):
++            chromium.stock_instance_running(app, Platform.WINDOWS, strict=True)
++
++    def test_stock_instance_ignores_what_another_profile_runs(self):
++        # Everything a window on another profile leaves in the process
++        # list without the flag, plus the host Chrome starts on its own.
++        app = PurePosixPath("/Applications/Claude.app")
++        contents = "/Applications/Claude.app/Contents"
++        others = (
++            f"{contents}/MacOS/Claude --user-data-dir=/x/2-b\n"
++            f"{contents}/Frameworks/Electron Framework.framework/Helpers/"
++            "chrome_crashpad_handler --no-rate-limit --database=/x/2-b/Crashpad\n"
++            f"{contents}/Helpers/disclaimer --pgroup -- /x/2-b/claude-code/claude\n"
++            f"{contents}/Helpers/chrome-native-host chrome-extension://abc/\n"
++        )
++        with patch.object(chromium.subprocess, "run") as run:
++            run.return_value = MagicMock(stdout=_ps(others))
++            assert not chromium.stock_instance_running(app, Platform.MACOS)
++            run.return_value = MagicMock(stdout=_ps(others + f"{contents}/MacOS/Claude\n"))
++            assert chromium.stock_instance_running(app, Platform.MACOS)
++
++    def test_stock_instance_of_a_bare_executable(self):
++        # Off macOS the app is the executable, which its helpers share.
++        app = PurePosixPath("/opt/claude/claude")
++        others = (
++            "/opt/claude/claude --user-data-dir=/x/2-b\n"
++            "/opt/claude/claude --type=zygote --no-zygote-sandbox\n"
++            "/opt/claude/claude_crashpad_handler --database=/x/2-b/Crashpad\n"
++        )
++        with patch.object(chromium.subprocess, "run") as run:
++            run.return_value = MagicMock(stdout=_ps(others))
++            assert not chromium.stock_instance_running(app, Platform.LINUX)
++            for stock in ("/opt/claude/claude\n", "/opt/claude/claude --no-sandbox\n"):
++                run.return_value = MagicMock(stdout=_ps(others + stock))
++                assert chromium.stock_instance_running(app, Platform.LINUX)
++
++
++class TestRelocate:
++    def test_a_rename_that_fails_midway_is_undone(self, tmp_path):
++        """The second profile cannot take its new name: the first one, already
++        renamed, goes back, so a swap never leaves one account moved."""
++        a, b = tmp_path / "1-a", tmp_path / "2-b"
++        new_a, new_b = tmp_path / "2-a", tmp_path / "1-b"
++        a.mkdir()
++        b.mkdir()
++        new_b.mkdir()  # taken
++        with pytest.raises(SessionError, match="Could not move the Claude Desktop profile"):
++            chromium.relocate_profile_dirs([(a, new_a), (b, new_b)], "Claude Desktop")
++        assert a.is_dir() and b.is_dir() and not new_a.exists()
++        assert not list(tmp_path.glob("*.relocating"))
 diff --git a/tests/test_config_cli.py b/tests/test_config_cli.py
-index 86e17cff405e8df7a23135e83393d181fd88aa43..aa0ca35b95b6e3f1832bb3e1a503b31edfc83316 100644
+index 1e63c64fbe72141658bc1e4eb5533f44420f100b..b63e332fbe41bc5e79091334d6f9b9fde518760c 100644
 --- a/tests/test_config_cli.py
 +++ b/tests/test_config_cli.py
-@@ -57,9 +57,12 @@ class TestConfigList:
+@@ -58,9 +58,12 @@ class TestConfigList:
+             "usage.headerProbe",
              "usage.fableProbe",
-             "desktop.appPath",
-             "desktop.shareSessions",
+             "usage.requestLog",
 +            "chrome.appPath",
 +            "chrome.cloneStockProfile",
 +            "chrome.followSwitch",
@@ -2644,30 +3429,30 @@ index 86e17cff405e8df7a23135e83393d181fd88aa43..aa0ca35b95b6e3f1832bb3e1a503b31e
  
      def test_set_key_not_marked_default(self, temp_home, capsys):
          _run(["set", "autoswitch.cooldownSeconds", "600"], capsys)
-@@ -86,7 +89,7 @@ class TestConfigList:
+@@ -87,7 +90,7 @@ class TestConfigList:
          assert payload["schemaVersion"] == 1
          assert payload["path"].endswith("settings.json")
          by_key = {entry["key"]: entry for entry in payload["settings"]}
 -        assert len(by_key) == 17
 +        assert len(by_key) == 20
+         assert by_key["claude.disableAccountDialog"]["value"] is False
+         assert by_key["claude.disableAccountDialog"]["isSet"] is False
          assert by_key["autoswitch.threshold"]["value"] == 90.0
-         assert by_key["autoswitch.threshold"]["isSet"] is False
-         # An unset weekly line reports null, not the threshold it falls back
 diff --git a/tests/test_settings.py b/tests/test_settings.py
-index b2f6a761d12bfe8853f31a1790430a1a8b7d3375..b8faa3fc588d842c9ad7cae2971fe3434502e206 100644
+index 0a3f8b1994f3fd98f75f4f96090f5f658a199399..7382ddc387dd624b4c11d60d906f2457aca65418 100644
 --- a/tests/test_settings.py
 +++ b/tests/test_settings.py
-@@ -17,6 +17,7 @@ from claude_swap.settings import (
+@@ -18,6 +18,7 @@ from claude_swap.settings import (
      SETTING_SPECS,
      atomic_write_json,
      AutoSwitchSettings,
 +    ChromeSettings,
-     DesktopSettings,
+     ClaudeSettings,
      RunSettings,
      UiSettings,
-@@ -333,6 +334,9 @@ class TestSettingSpecs:
-         assert by_section["desktop"] == {
-             f.name for f in DesktopSettings.__dataclass_fields__.values()
+@@ -393,6 +394,9 @@ class TestSettingSpecs:
+         assert by_section["usage"] == {
+             f.name for f in UsageSettings.__dataclass_fields__.values()
          }
 +        assert by_section["chrome"] == {
 +            f.name for f in ChromeSettings.__dataclass_fields__.values()
@@ -2675,10 +3460,10 @@ index b2f6a761d12bfe8853f31a1790430a1a8b7d3375..b8faa3fc588d842c9ad7cae2971fe343
  
      def test_defaults_match_dataclass(self):
          sources = {
-@@ -342,6 +346,7 @@ class TestSettingSpecs:
+@@ -402,6 +406,7 @@ class TestSettingSpecs:
+             "run": RunSettings(),
              "updates": UpdateSettings(),
              "usage": UsageSettings(),
-             "desktop": DesktopSettings(),
 +            "chrome": ChromeSettings(),
          }
          for spec in SETTING_SPECS.values():
