@@ -930,7 +930,7 @@ index 0000000000000000000000000000000000000000..258659e423184986b957b407ca280060
 +            failed = True
 +    return 1 if failed else 0
 diff --git a/src/claude_swap/desktop_manager.py b/src/claude_swap/desktop_manager.py
-index b3234ddb17a03d5e21ce9e1a036fa4306b413d4f..32c515f1012139d36cddf011856aa3a7bb592db4 100644
+index f58e3f3599a4019e9d65eda38e39f5376a54a11c..2ec9f340d7639d6478a08de4bce68c3137b76d9e 100644
 --- a/src/claude_swap/desktop_manager.py
 +++ b/src/claude_swap/desktop_manager.py
 @@ -23,6 +23,10 @@ between the accounts' directories (``desktop_index.py``), so every window
@@ -955,7 +955,7 @@ index b3234ddb17a03d5e21ce9e1a036fa4306b413d4f..32c515f1012139d36cddf011856aa3a7
      def _targets(
          self, identifiers: list[str], all_accounts: bool,
          report: Callable[[str], None] = error,
-@@ -257,6 +265,17 @@ class DesktopManager:
+@@ -272,6 +280,17 @@ class DesktopManager:
              failed = bool(reopen(number)) or failed
          return 1 if failed else 0
  
@@ -2385,10 +2385,10 @@ index 0000000000000000000000000000000000000000..f6c6989dda81916ea377369fb319317a
 +            cli.main()
 +        assert "desktop --sync-envs <num|email> --from <num|email>" in capsys.readouterr().out
 diff --git a/tests/test_desktop_manager.py b/tests/test_desktop_manager.py
-index cd755c4123f3390c5ef4262892ac8d7dbfe9f17e..a813b91e0df7ecd3888608f29c5bc837afe3366e 100644
+index 0b98facb1bebce4f1f275a362cae0d2b4142069b..dcf5131f98be2bf188e6b75bb268d451c035e728 100644
 --- a/tests/test_desktop_manager.py
 +++ b/tests/test_desktop_manager.py
-@@ -1342,7 +1342,7 @@ class TestCli:
+@@ -1430,7 +1430,7 @@ class TestCli:
      @pytest.mark.parametrize("argv, message", [
          (["--quit"], "--quit needs an account or --all"),
          (["--restart"], "--restart needs an account or --all"),

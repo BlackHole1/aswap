@@ -256,7 +256,7 @@ index 1dcfec38a1497aa42bcd17e72307ae6c1d65d836..59ae42281b101f8fa530d87cb83ba9ea
 +                    os.unlink(tmp)
 +    return changes
 diff --git a/src/claude_swap/desktop_manager.py b/src/claude_swap/desktop_manager.py
-index 43f367d4f3c185d8b1ee9cda758ce7a72b3bd011..b3234ddb17a03d5e21ce9e1a036fa4306b413d4f 100644
+index 338b99992b4acb883e988e8e31279a5571e4760e..f58e3f3599a4019e9d65eda38e39f5376a54a11c 100644
 --- a/src/claude_swap/desktop_manager.py
 +++ b/src/claude_swap/desktop_manager.py
 @@ -20,7 +20,8 @@ The Code tab lists ``claude-code-sessions/<account uuid>/<org uuid>/`` of
@@ -269,7 +269,7 @@ index 43f367d4f3c185d8b1ee9cda758ce7a72b3bd011..b3234ddb17a03d5e21ce9e1a036fa430
  
  **Closing.** The copy to close is found by the ``--user-data-dir=<folder>``
  argument its processes carry (``chromium.py``): the main process is asked to
-@@ -352,7 +353,9 @@ class DesktopManager:
+@@ -367,7 +368,9 @@ class DesktopManager:
  
      def sync_session_index(self) -> int:
          """Copy Code tab session records between every account's index so
@@ -280,7 +280,7 @@ index 43f367d4f3c185d8b1ee9cda758ce7a72b3bd011..b3234ddb17a03d5e21ce9e1a036fa430
  
          Covers the account the normal app is signed in as and every account
          whose data folder exists; returns how many files changed. Does
-@@ -393,12 +396,16 @@ class DesktopManager:
+@@ -413,12 +416,16 @@ class DesktopManager:
              return 0
          state = folders / SESSION_SYNC_STATE
          changes = 0
@@ -298,7 +298,7 @@ index 43f367d4f3c185d8b1ee9cda758ce7a72b3bd011..b3234ddb17a03d5e21ce9e1a036fa430
                  if len(dirs) >= 2:
                      scratch = [w / desktop_index.SCRATCH for w in windows]
                      # The normal app and the account's own window both save
-@@ -416,6 +423,18 @@ class DesktopManager:
+@@ -440,6 +447,18 @@ class DesktopManager:
                          ],
                          scratch, state,
                      )
@@ -318,10 +318,10 @@ index 43f367d4f3c185d8b1ee9cda758ce7a72b3bd011..b3234ddb17a03d5e21ce9e1a036fa430
              print(dimmed(f"  not syncing Code tab sessions: {exc}"))
          return changes
 diff --git a/tests/test_desktop_manager.py b/tests/test_desktop_manager.py
-index 54d00614c6c05e32dbbb5eb14a76f362264d4dd8..cd755c4123f3390c5ef4262892ac8d7dbfe9f17e 100644
+index e27066b0442dba01996f2df24a8681538e30c121..0b98facb1bebce4f1f275a362cae0d2b4142069b 100644
 --- a/tests/test_desktop_manager.py
 +++ b/tests/test_desktop_manager.py
-@@ -956,6 +956,201 @@ class TestSharedState:
+@@ -1044,6 +1044,201 @@ class TestSharedState:
          assert {n: (two / n).read_text() for n in before} == before
          assert {p.name: p.read_text() for p in (pretty, gone, folder)} == before
  

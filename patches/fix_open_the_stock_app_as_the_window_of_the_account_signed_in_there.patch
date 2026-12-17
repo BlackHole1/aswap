@@ -41,10 +41,10 @@ started. Neither start nor quit of the stock app was run on Windows.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/docs/desktop.md b/docs/desktop.md
-index e6e2dde7f5a2a05bb83b8bf851a29b686ee7395a..69e94854a7ebd95be2181a3c41b3ce462fb98ace 100644
+index e6e2dde7f5a2a05bb83b8bf851a29b686ee7395a..f838b14408b710ac05a6c70aeca4fa1d073caf72 100644
 --- a/docs/desktop.md
 +++ b/docs/desktop.md
-@@ -33,6 +33,10 @@ The app is started with the environment of a login session, not your terminal's.
+@@ -33,9 +33,13 @@ The app is started with the environment of a login session, not your terminal's.
  
  Measured on Claude Desktop 18.35363.2, on macOS and on Windows 11.
  
@@ -54,7 +54,11 @@ index e6e2dde7f5a2a05bb83b8bf851a29b686ee7395a..69e94854a7ebd95be2181a3c41b3ce46
 +
  ## Closing and restarting
  
- `cswap desktop --quit 2` closes account 2's window: it asks the copy of the app on that account's folder to quit, and ends it when it is still running 5 seconds later. `--quit --all` closes every account's window, and a window on a folder in `desktop/` that is no account's. A window's processes are found by the `--user-data-dir` they were started with, so your normal app is never closed.
+-`cswap desktop --quit 2` closes account 2's window: it asks the copy of the app on that account's folder to quit, and ends it when it is still running 5 seconds later. `--quit --all` closes every account's window, and a window on a folder in `desktop/` that is no account's. A window's processes are found by the `--user-data-dir` they were started with, so your normal app is never closed.
++`cswap desktop --quit 2` closes account 2's window: it asks the copy of the app on that account's folder to quit, and ends it when it is still running 5 seconds later. `--quit --all` closes every account's window, and a window on a folder in `desktop/` that is no account's. A window's processes are found by the `--user-data-dir` they were started with, so your normal app is left alone, unless it is the window of one of the accounts (see above): `--quit` and `--restart` of that account, and `--quit --all`, close it.
+ 
+ `cswap desktop --restart 2` closes the window, waits until the app is gone, and opens it again. A window that was closed is opened. `--restart --all` restarts the windows that are open and opens no other.
+ 
 diff --git a/src/claude_swap/cli.py b/src/claude_swap/cli.py
 index 98c2933a4bb40aa8becd09f7c28a016257c8d6c6..68d3096a4e45801153318062230e3818aeaa2bd4 100644
 --- a/src/claude_swap/cli.py
@@ -105,8 +109,52 @@ index 98c2933a4bb40aa8becd09f7c28a016257c8d6c6..68d3096a4e45801153318062230e3818
          print(f"  {row['number']}: {row['email']:<{width}}  {state}")
          if row["last_account"]:
              note = _desktop_other_account_note(
+diff --git a/src/claude_swap/desktop_envs.py b/src/claude_swap/desktop_envs.py
+index 258659e423184986b957b407ca28006091006cea..5d2bc8d4778e001c182cc174c7e5cb2697cffe17 100644
+--- a/src/claude_swap/desktop_envs.py
++++ b/src/claude_swap/desktop_envs.py
+@@ -593,9 +593,15 @@ def account_homes(manager: DesktopManager, number: str) -> list[Home]:
+     return homes
+ 
+ 
+-def _open_reason(home: Home, number: str) -> str | None:
++def _open_reason(manager: DesktopManager, home: Home, number: str) -> str | None:
+     """Why the profile cannot be written right now, or None. Where it
+-    cannot be told whether the app runs on it, the database lock decides."""
++    cannot be told whether the app runs on it, the database lock decides.
++
++    The step it names closes the copy it found: ``--quit`` closes the
++    account's window, which is the normal app for the account signed in
++    there, so a copy left open on the account's own folder is quit from
++    its window.
++    """
+     if home.stock:
+         if desktop_manager.stock_copy():
+             return (
+@@ -606,6 +612,12 @@ def _open_reason(home: Home, number: str) -> str | None:
+     copy = desktop._copy_on(home.data_dir)
+     if copy:
+         pids = f" (PID {', '.join(map(str, copy))})" if isinstance(copy, list) else ""
++        if manager.window_dir(number) != home.data_dir:
++            return (
++                f"Claude Desktop open{pids} on the account's own folder, "
++                f"{home.data_dir}; quit it from its window first."
++                f"{desktop._quit_hint()}"
++            )
+         return (
+             f"Claude Desktop open{pids}; close it first "
+             f"('cswap desktop --quit {number}')"
+@@ -694,7 +706,7 @@ def sync(
+             print(f"  {label} {dimmed('never opened, nothing to sync')}")
+             continue
+         blocked = next(
+-            (why for home in homes if (why := _open_reason(home, number))),
++            (why for home in homes if (why := _open_reason(manager, home, number))),
+             None,
+         )
+         if blocked:
 diff --git a/src/claude_swap/desktop_manager.py b/src/claude_swap/desktop_manager.py
-index 32c515f1012139d36cddf011856aa3a7bb592db4..fdcb8f64f2ba3dd18e68c62c5ac429c451c5bba3 100644
+index 2ec9f340d7639d6478a08de4bce68c3137b76d9e..10f63f992dc637924320abd5ff1b619774a0d889 100644
 --- a/src/claude_swap/desktop_manager.py
 +++ b/src/claude_swap/desktop_manager.py
 @@ -27,12 +27,21 @@ The Code tab's environments are per account too, but live inside the data
@@ -316,7 +364,7 @@ index 32c515f1012139d36cddf011856aa3a7bb592db4..fdcb8f64f2ba3dd18e68c62c5ac429c4
      def _account_uuid(self, number: str) -> str:
          data = self.switcher._get_sequence_data() or {}
          return str(data.get("accounts", {}).get(number, {}).get("uuid", "") or "")
-@@ -196,12 +350,50 @@ class DesktopManager:
+@@ -196,13 +350,51 @@ class DesktopManager:
      def open_window(self, number: str) -> desktop.OpenResult:
          """Open the account's window, or bring it forward when it is open
          (``desktop.open_window``), sharing the normal app's state with it
@@ -328,6 +376,7 @@ index 32c515f1012139d36cddf011856aa3a7bb592db4..fdcb8f64f2ba3dd18e68c62c5ac429c4
          return desktop.open_window(
              self.data_dir(number),
              prepare=lambda folder: self.sync_shared_state(folder, number),
+             prepared=SHARED_STATE_ITEMS,
          )
  
 +    def _open_stock(self) -> desktop.OpenResult:
@@ -368,7 +417,7 @@ index 32c515f1012139d36cddf011856aa3a7bb592db4..fdcb8f64f2ba3dd18e68c62c5ac429c4
      def quit(
          self, identifiers: list[str], all_accounts: bool = False,
          report: Callable[[str], None] = error,
-@@ -218,10 +410,13 @@ class DesktopManager:
+@@ -222,10 +414,13 @@ class DesktopManager:
              if target is None:
                  continue
              number, email = target
@@ -384,7 +433,7 @@ index 32c515f1012139d36cddf011856aa3a7bb592db4..fdcb8f64f2ba3dd18e68c62c5ac429c4
              else:
                  print(f"  {number}. {email} {dimmed('not open')}")
          if all_accounts:
-@@ -252,14 +447,19 @@ class DesktopManager:
+@@ -267,14 +462,19 @@ class DesktopManager:
              if target is None:
                  continue
              number, email = target
@@ -407,8 +456,34 @@ index 32c515f1012139d36cddf011856aa3a7bb592db4..fdcb8f64f2ba3dd18e68c62c5ac429c4
              elif all_accounts:
                  continue
              failed = bool(reopen(number)) or failed
+diff --git a/tests/test_desktop_envs.py b/tests/test_desktop_envs.py
+index f6c6989dda81916ea377369fb319317a863306e1..9f520734fd7499d9bd6f5d7a90fb8944e3c1f64b 100644
+--- a/tests/test_desktop_envs.py
++++ b/tests/test_desktop_envs.py
+@@ -219,6 +219,21 @@ class TestTargets:
+         assert _entries(own)[store_key("uuid-2")] == _store("mine too")
+         assert "open on the stock profile" in _plain(capsys.readouterr().err)
+ 
++    def test_a_copy_on_the_own_folder_of_the_stock_account_is_not_sent_to_quit(
++        self, manager, stock, capsys
++    ):
++        """``--quit 2`` closes the normal app once account 2 is signed in
++        there, so it is not the step that closes the copy on its own folder."""
++        _sign_stock_in(stock, "uuid-2")
++        _profile(stock, {"uuid-2": _store("mine")})
++        own = _profile(_own(manager, "2"), {"uuid-2": _store("mine too")})
++        with patch.object(desktop, "_copy_on", return_value=[41]):
++            assert manager.sync_envs(["2"], source="1") == 1
++        assert _entries(own)[store_key("uuid-2")] == _store("mine too")
++        err = _plain(capsys.readouterr().err)
++        assert f"Claude Desktop open (PID 41) on the account's own folder, {own}" in err
++        assert "quit it from its window" in err and "--quit 2" not in err
++
+     def test_the_database_lock_is_held_while_the_profile_is_written(self, manager):
+         """A POSIX lock goes when the process closes any descriptor of the
+         file, so nothing between taking it and the write may open ``LOCK``."""
 diff --git a/tests/test_desktop_manager.py b/tests/test_desktop_manager.py
-index a813b91e0df7ecd3888608f29c5bc837afe3366e..6c000ab003653e05a8bf0f9658c131016cd08eec 100644
+index dcf5131f98be2bf188e6b75bb268d451c035e728..e10ea2d022e854259178db3f00c4d5f7d2c21c2d 100644
 --- a/tests/test_desktop_manager.py
 +++ b/tests/test_desktop_manager.py
 @@ -10,6 +10,7 @@ from __future__ import annotations
@@ -419,7 +494,7 @@ index a813b91e0df7ecd3888608f29c5bc837afe3366e..6c000ab003653e05a8bf0f9658c13101
  from pathlib import Path, PureWindowsPath
  from unittest.mock import MagicMock, patch
  
-@@ -1225,6 +1226,273 @@ class TestStock:
+@@ -1313,6 +1314,273 @@ class TestStock:
              assert manager._window_open(manager.data_dir("1")) is is_open
  
  

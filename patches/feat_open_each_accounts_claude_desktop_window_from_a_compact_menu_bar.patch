@@ -52,7 +52,7 @@ index 12da7ae88dd0e55cba844b06561aa9c8ec57d0ae..6a874929a85c6b6641fe87217c0a163d
  
  `cswap menubar` runs from a small wrapper app, `/Applications/claude-swap Menubar.app`, that it builds (and refreshes after upgrades) on every start. The wrapper gives it the bundle identifier `com.claude-swap.menubar`, which menu bar managers (Dimble, Ice, Bartender, SaneBar) need to list, hide and order the icon. If `/Applications` is not writable the bundle lands in the data directory with a one-line warning; there, the first time a manager hides anything the icon goes down with it. Set `CLAUDE_SWAP_NO_BUNDLE=1` to run in the plain interpreter instead.
 diff --git a/src/claude_swap/desktop_manager.py b/src/claude_swap/desktop_manager.py
-index 1f4db7d21bb3df73466ecfb319cb61769712290c..9efa3d3d478b65e798a436649ef1f5c09e73467b 100644
+index cc9a79c5a2aaa9d6405e19f8a05a992f922a83dd..cc2f4330d9698ebfc9a2513c1f1d55e7accf6cbb 100644
 --- a/src/claude_swap/desktop_manager.py
 +++ b/src/claude_swap/desktop_manager.py
 @@ -56,6 +56,7 @@ import sys
@@ -71,7 +71,15 @@ index 1f4db7d21bb3df73466ecfb319cb61769712290c..9efa3d3d478b65e798a436649ef1f5c0
      ConfigError,
      LockError,
      SessionError,
-@@ -266,6 +268,17 @@ def _start_stock() -> None:
+@@ -80,6 +82,7 @@ from claude_swap.fsutil import (
+     make_dir_link,
+     remove_link,
+ )
++from claude_swap.locking import FileLock
+ from claude_swap.printer import accent, dimmed, error
+ from claude_swap.session import QUARANTINE_DIRNAME
+ 
+@@ -266,6 +269,17 @@ def _start_stock() -> None:
          )
  
  
@@ -89,7 +97,7 @@ index 1f4db7d21bb3df73466ecfb319cb61769712290c..9efa3d3d478b65e798a436649ef1f5c0
  class DesktopManager:
      """What the Claude Desktop windows of accounts share, and closing and
      restarting them."""
-@@ -332,6 +345,40 @@ class DesktopManager:
+@@ -332,6 +346,40 @@ class DesktopManager:
              )
          return rows
  
@@ -130,8 +138,8 @@ index 1f4db7d21bb3df73466ecfb319cb61769712290c..9efa3d3d478b65e798a436649ef1f5c0
      def _account_uuid(self, number: str) -> str:
          data = self.switcher._get_sequence_data() or {}
          return str(data.get("accounts", {}).get(number, {}).get("uuid", "") or "")
-@@ -373,6 +420,35 @@ class DesktopManager:
-             prepare=lambda folder: self.sync_shared_state(folder, number),
+@@ -374,6 +422,35 @@ class DesktopManager:
+             prepared=SHARED_STATE_ITEMS,
          )
  
 +    def open(
@@ -166,8 +174,34 @@ index 1f4db7d21bb3df73466ecfb319cb61769712290c..9efa3d3d478b65e798a436649ef1f5c0
      def _open_stock(self) -> desktop.OpenResult:
          """Start the normal app, or bring it forward when it is open, under
          the lock that orders starts. Its data folder is the one the others
+@@ -696,6 +773,25 @@ class DesktopManager:
+             print(dimmed(f"  not syncing Code tab sessions: {exc}"))
+         return changes
+ 
++    def sync_between_starts(self) -> int:
++        """``sync_session_index`` for a caller that starts no window, which
++        is the menu bar's refresh.
++
++        It runs under the lock that orders starts, so no window cswap
++        starts comes up between the look at which windows are open and the
++        records written on what that look said. A start that holds the lock
++        syncs before it starts its window, so this pass is skipped and not
++        waited for. The lock is taken here and never in
++        ``sync_session_index``, which a start calls while it holds it.
++        """
++        lock = FileLock(desktop.launch_lock_path(), timeout=0)
++        if not lock.acquire():
++            return 0
++        try:
++            return self.sync_session_index()
++        finally:
++            lock.release()
++
+     def _window_open(self, window: Path) -> bool:
+         """Is a copy of the app running on the data folder ``window``? Not
+         knowing reads as open, which costs a file set aside or a late copy
 diff --git a/src/claude_swap/menubar.py b/src/claude_swap/menubar.py
-index 5c9a6c3188953f72ee8c563ef79fe2bcbd6a0394..c4a34fee14ca82e6da2df28225e0508f2e10d696 100644
+index 5c9a6c3188953f72ee8c563ef79fe2bcbd6a0394..8ba03a137be7e81d0688196b1aaa055513da3af8 100644
 --- a/src/claude_swap/menubar.py
 +++ b/src/claude_swap/menubar.py
 @@ -15,6 +15,7 @@ unit-tested in CI; ``rumps`` is imported lazily inside the app glue.
@@ -400,7 +434,7 @@ index 5c9a6c3188953f72ee8c563ef79fe2bcbd6a0394..c4a34fee14ca82e6da2df28225e0508f
 +                    self.desktop_profiles = self._desktop.profiles()
 +                    # Windows open at login, not through cswap, still get the
 +                    # sessions other windows saved.
-+                    self._desktop.sync_session_index()
++                    self._desktop.sync_between_starts()
 +                except Exception:
 +                    self.switcher._logger.debug("menubar desktop scan failed", exc_info=True)
                  self.snapshot = snap
@@ -648,10 +682,10 @@ index 5c9a6c3188953f72ee8c563ef79fe2bcbd6a0394..c4a34fee14ca82e6da2df28225e0508f
              def cb(_sender):
                  self.settings.title_pct = mode
 diff --git a/tests/test_desktop_manager.py b/tests/test_desktop_manager.py
-index 421cb55c066bffb42d551adbf6c8ebf096b69ba4..4fcbdb34174d5bac24fc88fd528bb8a9971abb70 100644
+index 5d3d396b0a3c4103933024800790fb340c1863f0..0af3917d517458cbb1c2dac5af4a1b5dad1a595c 100644
 --- a/tests/test_desktop_manager.py
 +++ b/tests/test_desktop_manager.py
-@@ -1545,6 +1545,76 @@ class TestStockWindow:
+@@ -1633,6 +1633,104 @@ class TestStockWindow:
              assert dm.windows_stock_pids(stock) == []
  
  
@@ -675,6 +709,34 @@ index 421cb55c066bffb42d551adbf6c8ebf096b69ba4..4fcbdb34174d5bac24fc88fd528bb8a9
 +        assert rows[1].data_dir == two
 +        assert manager.window_pid(two) == 7
 +        assert manager.window_pid(manager.data_dir("1")) is None
++
++    def test_the_background_sync_holds_the_lock_that_orders_starts(self, manager):
++        """No window cswap starts may come up between the sync's look at
++        which windows are open and what it writes."""
++        from claude_swap.locking import FileLock
++
++        held = []
++
++        def sync():
++            probe = FileLock(desktop.launch_lock_path(), timeout=0)
++            held.append(not probe.acquire())
++            return 3
++
++        with patch.object(manager, "sync_session_index", side_effect=sync):
++            assert manager.sync_between_starts() == 3
++        assert held == [True]
++        free = FileLock(desktop.launch_lock_path(), timeout=0)
++        assert free.acquire()
++        free.release()
++
++    def test_the_background_sync_is_skipped_while_a_window_is_starting(self, manager):
++        lock = desktop._launch_lock()
++        try:
++            with patch.object(manager, "sync_session_index") as sync:
++                assert manager.sync_between_starts() == 0
++            sync.assert_not_called()
++        finally:
++            lock.release()
 +
 +    def test_profiles_take_the_normal_app_for_its_login(
 +        self, manager, stock, monkeypatch, sample_sequence_data

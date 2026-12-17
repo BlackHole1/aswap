@@ -32,7 +32,7 @@ app running. Not run again on upstream's start path, which adds the
 login environment and the detached start.
 
 diff --git a/docs/desktop.md b/docs/desktop.md
-index 69e94854a7ebd95be2181a3c41b3ce462fb98ace..f4e650c611de499b520d0b8b023a351275278b35 100644
+index f838b14408b710ac05a6c70aeca4fa1d073caf72..8fdf970e23dc6b16f12a5f2c3d5c181d6a3ff207 100644
 --- a/docs/desktop.md
 +++ b/docs/desktop.md
 @@ -1,6 +1,6 @@
@@ -63,7 +63,7 @@ index 69e94854a7ebd95be2181a3c41b3ce462fb98ace..f4e650c611de499b520d0b8b023a3512
  - How the app's updater behaves while several copies run. All windows are the one installed app.
  - Sign-in with Google or SSO in a window. Only the email sign-in was tried.
 diff --git a/src/claude_swap/desktop.py b/src/claude_swap/desktop.py
-index a990f85cd7ce1cfc6f3f1e984ef6ec344c82a654..3fcc7cf3cdf3696fd00b0bb7d1c2acbec1e9245f 100644
+index 7bf566679f8bc6023ef55a9d86ab13ec600b0e0d..b25e7660e43e8c2a22fe8ce25bebe59a3ac6def4 100644
 --- a/src/claude_swap/desktop.py
 +++ b/src/claude_swap/desktop.py
 @@ -31,8 +31,9 @@ Anthropic does not document for this app. Measured on Claude Desktop
@@ -147,7 +147,7 @@ index a990f85cd7ce1cfc6f3f1e984ef6ec344c82a654..3fcc7cf3cdf3696fd00b0bb7d1c2acbe
      try:
          _spawn_detached([str(launcher), f"--user-data-dir={profile}"], env)
 diff --git a/src/claude_swap/desktop_manager.py b/src/claude_swap/desktop_manager.py
-index fdcb8f64f2ba3dd18e68c62c5ac429c451c5bba3..1f4db7d21bb3df73466ecfb319cb61769712290c 100644
+index 10f63f992dc637924320abd5ff1b619774a0d889..cc9a79c5a2aaa9d6405e19f8a05a992f922a83dd 100644
 --- a/src/claude_swap/desktop_manager.py
 +++ b/src/claude_swap/desktop_manager.py
 @@ -105,25 +105,38 @@ _STOCK_MAIN = re.compile(r"\.app/Contents/MacOS/Claude(?: -|$)")
@@ -247,10 +247,10 @@ index b4bfb36ec8cfdbefa3f1e799af23bbb25cda80d7..c20fe085768dbb0aa1ce95b69ee2b7db
          self, install: Path
      ):
 diff --git a/tests/test_desktop_manager.py b/tests/test_desktop_manager.py
-index 6c000ab003653e05a8bf0f9658c131016cd08eec..421cb55c066bffb42d551adbf6c8ebf096b69ba4 100644
+index e10ea2d022e854259178db3f00c4d5f7d2c21c2d..5d3d396b0a3c4103933024800790fb340c1863f0 100644
 --- a/tests/test_desktop_manager.py
 +++ b/tests/test_desktop_manager.py
-@@ -1352,7 +1352,7 @@ class TestStockWindow:
+@@ -1440,7 +1440,7 @@ class TestStockWindow:
          monkeypatch.setattr(desktop, "_login_env", lambda: {"LocalAppData": str(tmp_path)})
          spawned = []
          monkeypatch.setattr(desktop, "_spawn_detached", lambda argv, env: spawned.append(argv))
@@ -259,7 +259,7 @@ index 6c000ab003653e05a8bf0f9658c131016cd08eec..421cb55c066bffb42d551adbf6c8ebf0
              dm._start_stock()
          launcher = tmp_path / "AnthropicClaude" / "claude.exe"
          launcher.parent.mkdir()
-@@ -1438,6 +1438,58 @@ class TestStockWindow:
+@@ -1526,6 +1526,58 @@ class TestStockWindow:
          launcher.write_bytes(b"")
          assert manager.window_dir("1") == signed_in
  

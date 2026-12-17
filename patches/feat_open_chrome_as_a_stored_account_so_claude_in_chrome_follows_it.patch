@@ -1691,7 +1691,7 @@ index b58c03949586bcecdbc2f01e678d7dffab1b7aa3..7ba429dad984af065df265ceea8865e5
      rows = []
      for spec in SETTING_SPECS.values():
 diff --git a/src/claude_swap/switcher.py b/src/claude_swap/switcher.py
-index 4a2878660053bd915361eb07c7731399a10c58ba..4b4ce1d26e22c9c87abb42afc050aeeab9e643f8 100644
+index 4a2878660053bd915361eb07c7731399a10c58ba..8c19940f3f0e78748a08dbd9c3daa1aa7d5e0370 100644
 --- a/src/claude_swap/switcher.py
 +++ b/src/claude_swap/switcher.py
 @@ -1279,6 +1279,55 @@ class ClaudeAccountSwitcher:
@@ -1841,7 +1841,26 @@ index 4a2878660053bd915361eb07c7731399a10c58ba..4b4ce1d26e22c9c87abb42afc050aeea
              try:
                  self._delete_account_credentials(target, email)
                  self._delete_config_backup(target, email)
-@@ -10142,6 +10213,23 @@ class ClaudeAccountSwitcher:
+@@ -5662,6 +5733,7 @@ class ClaudeAccountSwitcher:
+ 
+         desktop_dir = self._desktop_dir(account_info)
+         desktop.ensure_closed(desktop_dir)
++        self._chrome_manager().ensure_closed(account_num, email, "--remove-account")
+ 
+         if str(active_account) == account_num:
+             warning(f"Warning: Account-{account_num} ({email}) is currently active")
+@@ -5678,6 +5750,10 @@ class ClaudeAccountSwitcher:
+                 print(dimmed("Cancelled"))
+                 return
+ 
++        # Chrome is asked again before the first deletion: the check in
++        # _delete_account_files comes after the desktop folder is gone.
++        self._chrome_manager().ensure_closed(account_num, email, "--remove-account")
++
+         # The desktop folder goes first: a window opened since the check
+         # above stops the removal here, before anything else is deleted.
+         try:
+@@ -10142,6 +10218,23 @@ class ClaudeAccountSwitcher:
          desktop_dirs = sorted(
              d.name for d in desktop_root.iterdir() if d.is_dir()
          ) if desktop_root.is_dir() else []
@@ -1865,7 +1884,7 @@ index 4a2878660053bd915361eb07c7731399a10c58ba..4b4ce1d26e22c9c87abb42afc050aeea
  
          warning("This will remove ALL claude-swap data from your system:")
          print(f"  - Backup directory: {self.backup_dir}")
-@@ -10158,6 +10246,8 @@ class ClaudeAccountSwitcher:
+@@ -10158,6 +10251,8 @@ class ClaudeAccountSwitcher:
                  "  - Claude Desktop folders (each window's sign-in and its "
                  f"list of conversations): {', '.join(desktop_dirs)}"
              )
@@ -1874,7 +1893,7 @@ index 4a2878660053bd915361eb07c7731399a10c58ba..4b4ce1d26e22c9c87abb42afc050aeea
          # The quarantine tree sits inside the backup dir, so rmtree below takes
          # it with everything else. Every file in it is the losing half of a
          # transcript collision that history migration deliberately refused to
-@@ -10264,6 +10354,9 @@ class ClaudeAccountSwitcher:
+@@ -10264,6 +10359,9 @@ class ClaudeAccountSwitcher:
                      f"Session profiles: {', '.join(d.name for d in session_dirs)}"
                  )
  
@@ -1886,10 +1905,10 @@ index 4a2878660053bd915361eb07c7731399a10c58ba..4b4ce1d26e22c9c87abb42afc050aeea
                  # Close log handlers before deleting (required on Windows)
 diff --git a/tests/test_chrome.py b/tests/test_chrome.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..64738e6325628daec4127d5bee714ac2d9912295
+index 0000000000000000000000000000000000000000..9e2b74ffcc57033af4f49f7e0767cfd51d6faae1
 --- /dev/null
 +++ b/tests/test_chrome.py
-@@ -0,0 +1,531 @@
+@@ -0,0 +1,549 @@
 +"""``cswap chrome``: Chrome with Claude in Chrome, one profile per stored account.
 +
 +The extension works as whoever is signed in to claude.ai in the browser,
@@ -2206,6 +2225,24 @@ index 0000000000000000000000000000000000000000..64738e6325628daec4127d5bee714ac2
 +            with pytest.raises(SessionError, match="Chrome is open .*--quit 2"):
 +                switcher._delete_account_files("2", "account2@example.com")
 +        creds.assert_not_called()
++
++    def test_remove_with_the_browser_open_keeps_the_desktop_folder(self, switcher):
++        """The account stays, so the folder of its Claude Desktop window
++        must stay too: Chrome is checked before anything is deleted."""
++        from claude_swap import desktop
++
++        record = switcher._get_sequence_data()["accounts"]["2"]
++        folder = switcher._desktop_dir(record)
++        folder.mkdir(parents=True)
++        (folder / "config.json").write_text("{}")
++        chrome_dir_for(switcher.backup_dir, "2", "account2@example.com").mkdir(parents=True)
++        with patch.object(chrome, "running_pids", return_value=[12]), \
++             patch.object(desktop, "ensure_closed"), \
++             patch.object(switcher, "_ensure_no_live_session"):
++            with pytest.raises(SessionError, match="Chrome is open"):
++                switcher.remove_account("2", assume_yes=True)
++        assert (folder / "config.json").is_file()
++        assert "2" in switcher._get_sequence_data()["accounts"]
 +
 +    def test_remove_checks_strictly_before_deleting(self, switcher):
 +        chrome_dir_for(switcher.backup_dir, "2", "account2@example.com").mkdir(parents=True)

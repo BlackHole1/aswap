@@ -269,10 +269,10 @@ index 327eae18bd75df481eac586acb7ac2aad374d4c3..8b611b17dcd47195472d39c44e1d62db
    %(prog)s chrome --all               one Chrome profile per account
 diff --git a/src/claude_swap/desktop_manager.py b/src/claude_swap/desktop_manager.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..d8a079369f9ed19548ae6b55ea4db7f65ef3eac2
+index 0000000000000000000000000000000000000000..91471cdeedb9c9d361c5093dd0e3ff94dff105ac
 --- /dev/null
 +++ b/src/claude_swap/desktop_manager.py
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,149 @@
 +"""Closing and restarting the Claude Desktop windows of accounts.
 +
 +``desktop.py`` opens one window on one data folder and never ends the app.
@@ -354,6 +354,9 @@ index 0000000000000000000000000000000000000000..d8a079369f9ed19548ae6b55ea4db7f6
 +
 +        ``--all`` also closes a window on a folder under the desktop root
 +        that is no account's, since ``purge`` refuses while one is open.
++        When one look cannot tell which folders have a window, each is
++        asked about on its own, and the close is reported as incomplete:
++        a window whose processes were not found is then not known closed.
 +        """
 +        targets = self._targets(identifiers, all_accounts, report)
 +        failed = any(t is None for t in targets)
@@ -370,7 +373,18 @@ index 0000000000000000000000000000000000000000..d8a079369f9ed19548ae6b55ea4db7f6
 +                print(f"  {number}. {email} {dimmed('not open')}")
 +        if all_accounts:
 +            root = desktop.desktop_root(self.switcher.backup_dir)
-+            for name in sorted(desktop.open_folders(self.switcher.backup_dir) or ()):
++            names = desktop.open_folders(self.switcher.backup_dir)
++            if names is None:
++                try:
++                    names = {d.name for d in root.iterdir() if d.is_dir()}
++                except OSError:
++                    names = set()
++                report(
++                    f"  {desktop.cannot_tell()}, so a window on a folder in "
++                    f"{root} may still be open"
++                )
++                failed = True
++            for name in sorted(names):
 +                if name in seen:
 +                    continue
 +                if quit_instance(root / name, platform=self.platform):
@@ -410,10 +424,10 @@ index 0000000000000000000000000000000000000000..d8a079369f9ed19548ae6b55ea4db7f6
 +        return 1 if failed else 0
 diff --git a/tests/test_desktop_manager.py b/tests/test_desktop_manager.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..622f767a9c75f46e42b9f1b2b9f8aedf1bf32443
+index 0000000000000000000000000000000000000000..c3cc10b69c01c9dff0d14900da234ba96a9a0f64
 --- /dev/null
 +++ b/tests/test_desktop_manager.py
-@@ -0,0 +1,318 @@
+@@ -0,0 +1,338 @@
 +"""``desktop_manager.py`` and the ``cswap desktop`` options that take several
 +accounts.
 +
@@ -559,8 +573,28 @@ index 0000000000000000000000000000000000000000..622f767a9c75f46e42b9f1b2b9f8aedf
 +            capsys.readouterr().out
 +        )
 +
-+    def test_quit_all_when_the_open_folders_cannot_be_told(self, manager):
++    def test_quit_all_when_the_open_folders_cannot_be_told(
++        self, manager, switcher, capsys
++    ):
++        """One folder whose window cannot be told about must not hide the
++        window on another: each folder is asked about, and the close is
++        not reported as complete."""
++        gone = desktop.desktop_root(switcher.backup_dir) / "gone_example.com-00000000"
++        gone.mkdir(parents=True)
 +        with patch.object(desktop, "open_folders", return_value=None), \
++             patch.object(
++                 dm, "quit_instance", side_effect=lambda d, **kw: d == gone
++             ) as quit:
++            assert manager.quit([], all_accounts=True) == 1
++        assert [c.args[0] for c in quit.call_args_list] == [
++            manager.data_dir("1"), manager.data_dir("2"), gone,
++        ]
++        captured = capsys.readouterr()
++        assert "gone_example.com-00000000 closed (no account slot)" in _plain(captured.out)
++        assert "may still be open" in _plain(captured.err)
++
++    def test_quit_all_with_no_window_on_another_folder(self, manager):
++        with patch.object(desktop, "open_folders", return_value=set()), \
 +             patch.object(dm, "quit_instance", return_value=False) as quit:
 +            assert manager.quit([], all_accounts=True) == 0
 +        assert quit.call_count == 2

@@ -444,7 +444,7 @@ index 0000000000000000000000000000000000000000..1dcfec38a1497aa42bcd17e72307ae6c
 +    )
 +    return changes
 diff --git a/src/claude_swap/desktop_manager.py b/src/claude_swap/desktop_manager.py
-index 1eb4a94a61eccba71b12b6e47f2fc77639e07feb..43f367d4f3c185d8b1ee9cda758ce7a72b3bd011 100644
+index 1628f368decfa7b49369d6b7629954aa66b547a3..338b99992b4acb883e988e8e31279a5571e4760e 100644
 --- a/src/claude_swap/desktop_manager.py
 +++ b/src/claude_swap/desktop_manager.py
 @@ -16,6 +16,12 @@ before a window is started on it (``desktop.shareSessions``, on by default).
@@ -517,10 +517,10 @@ index 1eb4a94a61eccba71b12b6e47f2fc77639e07feb..43f367d4f3c185d8b1ee9cda758ce7a7
              self.data_dir(number),
 -            prepare=lambda folder: self.sync_shared_state(folder),
 +            prepare=lambda folder: self.sync_shared_state(folder, number),
+             prepared=SHARED_STATE_ITEMS,
          )
  
-     def quit(
-@@ -224,9 +258,10 @@ class DesktopManager:
+@@ -239,9 +273,10 @@ class DesktopManager:
  
      # -- shared state ------------------------------------------------------
  
@@ -533,7 +533,7 @@ index 1eb4a94a61eccba71b12b6e47f2fc77639e07feb..43f367d4f3c185d8b1ee9cda758ce7a7
  
          Only called while no window uses ``data_dir``: merging moves files
          out from under a running app. With sharing on, a real directory the
-@@ -287,6 +322,103 @@ class DesktopManager:
+@@ -302,6 +337,112 @@ class DesktopManager:
                  make_dir_link(src, dest)
              except OSError as exc:
                  print(dimmed(f"  not sharing {name}: {exc}"))
@@ -586,6 +586,12 @@ index 1eb4a94a61eccba71b12b6e47f2fc77639e07feb..43f367d4f3c185d8b1ee9cda758ce7a7
 +        except SessionError:
 +            signed_in, stock_known = None, False
 +        accounts = (self.switcher._get_sequence_data() or {}).get("accounts", {})
++
++        def window(folder: Path) -> bool:
++            """A data folder a window can run on. One reached through a
++            link is left alone: it is another place's folder."""
++            return folder.is_dir() and not is_link(folder)
++
 +        dirs = []
 +        for number, record in sorted(accounts.items()):
 +            path = self._index_dir(root, number)
@@ -594,15 +600,14 @@ index 1eb4a94a61eccba71b12b6e47f2fc77639e07feb..43f367d4f3c185d8b1ee9cda758ce7a7
 +            own = self.data_dir(number)
 +            if record.get("uuid") == signed_in:
 +                profile = stock
-+            elif own.is_dir():
++            elif window(own):
 +                profile = own
 +            else:
 +                continue
 +            dirs.append((path, profile, own))
 +        folders = desktop.desktop_root(self.switcher.backup_dir)
 +        windows = [stock] + sorted(
-+            d for d in (folders.iterdir() if folders.is_dir() else [])
-+            if d.is_dir() and not is_link(d)
++            d for d in (folders.iterdir() if folders.is_dir() else []) if window(d)
 +        )
 +        if len(windows) < 2:
 +            return 0
@@ -621,12 +626,16 @@ index 1eb4a94a61eccba71b12b6e47f2fc77639e07feb..43f367d4f3c185d8b1ee9cda758ce7a7
 +                    # with its account unknown the normal app may be saving
 +                    # into any of them.
 +                    anywhere = live[stock] and not stock_known
++
++                    def saving(profile: Path, own: Path) -> bool:
++                        # A folder left out of the look, a linked one, is
++                        # not known closed.
++                        own_open = live[own] if own in live else own.is_dir()
++                        return live[profile] or own_open or anywhere
++
 +                    changes += desktop_index.sync(
 +                        [
-+                            desktop_index.IndexDir(
-+                                path, profile,
-+                                live[profile] or live.get(own, False) or anywhere,
-+                            )
++                            desktop_index.IndexDir(path, profile, saving(profile, own))
 +                            for path, profile, own in dirs
 +                        ],
 +                        scratch, state,
@@ -638,7 +647,7 @@ index 1eb4a94a61eccba71b12b6e47f2fc77639e07feb..43f367d4f3c185d8b1ee9cda758ce7a7
      def _window_open(self, window: Path) -> bool:
          """Is a copy of the app running on the data folder ``window``? Not
 diff --git a/tests/test_desktop_manager.py b/tests/test_desktop_manager.py
-index 462cd13dac4e15a05c2d3c4f1f2f3af7b8ea7bf3..54d00614c6c05e32dbbb5eb14a76f362264d4dd8 100644
+index 3f7290ca314bef7ef153c2bc928492fcba88e76f..e27066b0442dba01996f2df24a8681538e30c121 100644
 --- a/tests/test_desktop_manager.py
 +++ b/tests/test_desktop_manager.py
 @@ -8,15 +8,17 @@ and signals of ``chromium.py`` are stand-ins.
@@ -660,7 +669,7 @@ index 462cd13dac4e15a05c2d3c4f1f2f3af7b8ea7bf3..54d00614c6c05e32dbbb5eb14a76f362
  from claude_swap.fsutil import is_link
  from claude_swap.models import Platform
  from claude_swap.settings import (
-@@ -380,10 +382,10 @@ class TestSharedState:
+@@ -400,10 +402,10 @@ class TestSharedState:
          monkeypatch.setattr(desktop, "_wait_for", lambda check, timeout: [9])
          monkeypatch.setattr(desktop, "_start", lambda folder: calls.append("start"))
          with patch.object(
@@ -673,7 +682,7 @@ index 462cd13dac4e15a05c2d3c4f1f2f3af7b8ea7bf3..54d00614c6c05e32dbbb5eb14a76f362
  
      def test_an_open_window_is_brought_forward_with_its_state_left_alone(
          self, manager, stock, monkeypatch
-@@ -415,6 +417,545 @@ class TestSharedState:
+@@ -473,6 +475,575 @@ class TestSharedState:
          assert is_link(folder / "claude-code-sessions")
          assert result.first_use is True and result.folder_unused is True
  
@@ -716,6 +725,36 @@ index 462cd13dac4e15a05c2d3c4f1f2f3af7b8ea7bf3..54d00614c6c05e32dbbb5eb14a76f362
 +        assert not is_link(own)
 +        assert (own / "local_a.json").read_text() == "a"
 +        assert (index / "uuid-1" / "org-1" / "local_a.json").read_text() == "a"
++
++    def test_an_account_whose_folder_is_a_link_keeps_its_index_as_it_is(
++        self, manager, index, tmp_path
++    ):
++        """A linked folder is not among the windows looked at, so its
++        account's index is not synced on a guess that the window is closed."""
++        elsewhere = tmp_path / "elsewhere"
++        elsewhere.mkdir()
++        (elsewhere / "config.json").write_text("{}")
++        root = desktop.desktop_root(manager.switcher.backup_dir)
++        (root / "another").mkdir(parents=True)
++        make_dir_link(elsewhere, manager.data_dir("2"))
++        two = index / "uuid-2" / "org-2"
++        two.mkdir(parents=True)
++        (two / "local_b.json").write_text("b")
++        assert manager.sync_session_index() == 0
++        assert not (index / "uuid-1" / "org-1" / "local_b.json").exists()
++        assert os.listdir(two) == ["local_b.json"]
++
++    def test_the_normal_apps_account_with_a_linked_folder_is_not_known_closed(
++        self, manager, index, tmp_path
++    ):
++        self._open(manager, "2")
++        elsewhere = tmp_path / "elsewhere"
++        elsewhere.mkdir()
++        make_dir_link(elsewhere, manager.data_dir("1"))
++        with patch.object(desktop_index, "sync", return_value=0) as sync:
++            manager.sync_session_index()
++        live = {d.path.parent.name: d.live for d in sync.call_args.args[0]}
++        assert live == {"uuid-1": True, "uuid-2": False}
 +
 +    def test_the_newest_copy_wins_and_drops_the_archived_hint(self, manager, index):
 +        self._open(manager, "2")
@@ -1219,7 +1258,7 @@ index 462cd13dac4e15a05c2d3c4f1f2f3af7b8ea7bf3..54d00614c6c05e32dbbb5eb14a76f362
  
  class TestStock:
      def test_data_folder_per_platform(self, tmp_path, monkeypatch):
-@@ -464,6 +1005,23 @@ class TestStock:
+@@ -522,6 +1093,23 @@ class TestStock:
          assert dm.stock_copy() is True
          assert asked == [tmp_path / "Claude"]
  

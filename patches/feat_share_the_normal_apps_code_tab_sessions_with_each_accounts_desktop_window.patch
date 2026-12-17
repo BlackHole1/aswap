@@ -85,9 +85,18 @@ index 8b611b17dcd47195472d39c44e1d62db83e07d84..f34bf8c3c08256db77884c0335d9e536
              print(f"The Claude Desktop window of {label} is already open.")
          elif result.folder_unused:
 diff --git a/src/claude_swap/desktop.py b/src/claude_swap/desktop.py
-index 31cd83303f34db87866465b1d6a7f793278efa6a..a990f85cd7ce1cfc6f3f1e984ef6ec344c82a654 100644
+index 31cd83303f34db87866465b1d6a7f793278efa6a..7bf566679f8bc6023ef55a9d86ab13ec600b0e0d 100644
 --- a/src/claude_swap/desktop.py
 +++ b/src/claude_swap/desktop.py
+@@ -77,7 +77,7 @@ import shutil
+ import subprocess
+ import sys
+ import time
+-from collections.abc import Callable
++from collections.abc import Callable, Collection
+ from contextlib import contextmanager
+ from dataclasses import dataclass
+ from pathlib import Path
 @@ -143,6 +143,14 @@ class DesktopError(ClaudeSwitchError):
      """A Claude Desktop window could not be opened, or its folder removed."""
  
@@ -103,13 +112,15 @@ index 31cd83303f34db87866465b1d6a7f793278efa6a..a990f85cd7ce1cfc6f3f1e984ef6ec34
  @dataclass(frozen=True)
  class OpenResult:
      """What :func:`open_window` did.
-@@ -591,13 +599,19 @@ def starts_held():
+@@ -591,13 +599,23 @@ def starts_held():
          lock.release()
  
  
 -def open_window(profile: Path) -> OpenResult:
 +def open_window(
-+    profile: Path, prepare: Callable[[Path], None] | None = None
++    profile: Path,
++    prepare: Callable[[Path], None] | None = None,
++    prepared: Collection[str] = (),
 +) -> OpenResult:
      """Open the desktop window that runs on ``profile``, or bring it forward
      when it is already open.
@@ -120,21 +131,25 @@ index 31cd83303f34db87866465b1d6a7f793278efa6a..a990f85cd7ce1cfc6f3f1e984ef6ec34
 +
 +    ``prepare`` is called with the folder right before a copy is started on
 +    it, under the lock and once no copy runs there, so it may move files in
-+    the folder. What it puts there is not taken for the app's own files.
++    the folder. What it puts there is not taken for the app's own files:
++    ``prepared`` names the entries it keeps in the folder, so one that holds
++    nothing else, after a start that failed, is still on its first use.
      """
      if not supported():
          raise DesktopError(UNSUPPORTED)
-@@ -625,6 +639,9 @@ def open_window(profile: Path) -> OpenResult:
+@@ -624,7 +642,10 @@ def open_window(profile: Path) -> OpenResult:
+                 "cswap's data was removed while this waited (`cswap purge`?). "
                  "Nothing was started."
              ) from None
-         first_use = not has_profile(profile)
+-        first_use = not has_profile(profile)
++        first_use = not (_entries(profile) - set(prepared))
 +        if prepare is not None:
 +            prepare(profile)
 +        before = _entries(profile)
          _start(profile)
          started = _wait_for(lambda: _copy_on(profile), _START_TIMEOUT_S)
          if not started:
-@@ -634,7 +651,7 @@ def open_window(profile: Path) -> OpenResult:
+@@ -634,7 +655,7 @@ def open_window(profile: Path) -> OpenResult:
                  "opened before running this again." + _not_on_folder_hint()
              )
          folder_unused = first_use and not _wait_for(
@@ -144,7 +159,7 @@ index 31cd83303f34db87866465b1d6a7f793278efa6a..a990f85cd7ce1cfc6f3f1e984ef6ec34
          return OpenResult(
              pid=_pid(started), started=True,
 diff --git a/src/claude_swap/desktop_manager.py b/src/claude_swap/desktop_manager.py
-index d8a079369f9ed19548ae6b55ea4db7f65ef3eac2..1eb4a94a61eccba71b12b6e47f2fc77639e07feb 100644
+index 91471cdeedb9c9d361c5093dd0e3ff94dff105ac..1628f368decfa7b49369d6b7629954aa66b547a3 100644
 --- a/src/claude_swap/desktop_manager.py
 +++ b/src/claude_swap/desktop_manager.py
 @@ -1,33 +1,112 @@
@@ -271,7 +286,7 @@ index d8a079369f9ed19548ae6b55ea4db7f65ef3eac2..1eb4a94a61eccba71b12b6e47f2fc776
  
      def __init__(self, switcher: ClaudeAccountSwitcher):
          self.switcher = switcher
-@@ -71,6 +150,15 @@ class DesktopManager:
+@@ -71,6 +150,16 @@ class DesktopManager:
  
      # -- commands ----------------------------------------------------------
  
@@ -282,12 +297,13 @@ index d8a079369f9ed19548ae6b55ea4db7f65ef3eac2..1eb4a94a61eccba71b12b6e47f2fc776
 +        return desktop.open_window(
 +            self.data_dir(number),
 +            prepare=lambda folder: self.sync_shared_state(folder),
++            prepared=SHARED_STATE_ITEMS,
 +        )
 +
      def quit(
          self, identifiers: list[str], all_accounts: bool = False,
          report: Callable[[str], None] = error,
-@@ -133,3 +221,174 @@ class DesktopManager:
+@@ -147,3 +236,174 @@ class DesktopManager:
                  continue
              failed = bool(reopen(number)) or failed
          return 1 if failed else 0
@@ -592,7 +608,7 @@ index b63e332fbe41bc5e79091334d6f9b9fde518760c..fb5e1d1eb0e9ec74e15e728001420634
          assert by_key["claude.disableAccountDialog"]["isSet"] is False
          assert by_key["autoswitch.threshold"]["value"] == 90.0
 diff --git a/tests/test_desktop_manager.py b/tests/test_desktop_manager.py
-index 622f767a9c75f46e42b9f1b2b9f8aedf1bf32443..462cd13dac4e15a05c2d3c4f1f2f3af7b8ea7bf3 100644
+index c3cc10b69c01c9dff0d14900da234ba96a9a0f64..3f7290ca314bef7ef153c2bc928492fcba88e76f 100644
 --- a/tests/test_desktop_manager.py
 +++ b/tests/test_desktop_manager.py
 @@ -7,8 +7,9 @@ and signals of ``chromium.py`` are stand-ins.
@@ -649,7 +665,7 @@ index 622f767a9c75f46e42b9f1b2b9f8aedf1bf32443..462cd13dac4e15a05c2d3c4f1f2f3af7
  class TestLayout:
      def test_an_accounts_folder_is_the_one_desktop_py_names(self, manager, switcher):
          assert manager.data_dir("2") == desktop.profile_dir(
-@@ -193,6 +214,292 @@ class TestRestart:
+@@ -213,6 +234,330 @@ class TestRestart:
          assert opened == ["1"]
  
  
@@ -836,6 +852,44 @@ index 622f767a9c75f46e42b9f1b2b9f8aedf1bf32443..462cd13dac4e15a05c2d3c4f1f2f3af7
 +            assert manager.open_window("1").started is False
 +        sync.assert_not_called()
 +
++    def test_a_start_that_failed_leaves_the_next_one_a_first_open(
++        self, manager, stock, monkeypatch
++    ):
++        """The links a failed start left are all the folder holds, so the
++        next start still checks that the app writes into it."""
++        folder = manager.data_dir("1")
++        rows: list[tuple[int, str]] = []
++        monkeypatch.setattr(desktop, "_process_list", lambda: rows)
++        monkeypatch.setattr(desktop, "_POLL_S", 0)
++        monkeypatch.setattr(desktop, "_START_TIMEOUT_S", 0.05)
++        monkeypatch.setattr(desktop, "_FIRST_FILES_TIMEOUT_S", 0.05)
++        monkeypatch.setattr(desktop, "_start", lambda f: None)
++        with pytest.raises(desktop.DesktopError, match="did not show up"):
++            manager.open_window("1")
++        assert is_link(folder / "claude-code-sessions")
++        monkeypatch.setattr(
++            desktop, "_start",
++            lambda f: rows.append((9, f"{APP} --user-data-dir={f}")),
++        )
++        result = manager.open_window("1")
++        assert result.first_use is True and result.folder_unused is True
++
++    def test_a_folder_the_app_wrote_into_is_no_first_open(
++        self, manager, stock, monkeypatch
++    ):
++        folder = manager.data_dir("1")
++        folder.mkdir(parents=True)
++        (folder / "config.json").write_text("{}")
++        rows: list[tuple[int, str]] = []
++        monkeypatch.setattr(desktop, "_process_list", lambda: rows)
++        monkeypatch.setattr(desktop, "_POLL_S", 0)
++        monkeypatch.setattr(
++            desktop, "_start",
++            lambda f: rows.append((9, f"{APP} --user-data-dir={f}")),
++        )
++        result = manager.open_window("1")
++        assert result.first_use is False and result.folder_unused is False
++
 +    def test_a_first_open_still_says_so_with_the_links_in_place(
 +        self, manager, stock, monkeypatch
 +    ):
@@ -942,7 +996,7 @@ index 622f767a9c75f46e42b9f1b2b9f8aedf1bf32443..462cd13dac4e15a05c2d3c4f1f2f3af7
  class TestCli:
      @pytest.fixture(autouse=True)
      def supported(self, monkeypatch):
-@@ -275,9 +582,9 @@ class TestCli:
+@@ -295,9 +640,9 @@ class TestCli:
               patch.object(dm, "wait_closed", return_value=True), \
               patch.object(desktop, "open_window", return_value=OPENED) as opened:
              cli._desktop_windows_command(["--restart", "2"])
