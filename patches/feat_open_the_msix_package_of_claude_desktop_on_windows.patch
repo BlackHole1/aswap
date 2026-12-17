@@ -147,10 +147,10 @@ index 7bf566679f8bc6023ef55a9d86ab13ec600b0e0d..b25e7660e43e8c2a22fe8ce25bebe59a
      try:
          _spawn_detached([str(launcher), f"--user-data-dir={profile}"], env)
 diff --git a/src/claude_swap/desktop_manager.py b/src/claude_swap/desktop_manager.py
-index 10f63f992dc637924320abd5ff1b619774a0d889..cc9a79c5a2aaa9d6405e19f8a05a992f922a83dd 100644
+index 82f4b56c99394fb6200e756a5273fdbdda3ae734..8da91ceb48d82776ba6a901534a7d83893b53d63 100644
 --- a/src/claude_swap/desktop_manager.py
 +++ b/src/claude_swap/desktop_manager.py
-@@ -105,25 +105,38 @@ _STOCK_MAIN = re.compile(r"\.app/Contents/MacOS/Claude(?: -|$)")
+@@ -106,25 +106,38 @@ _STOCK_MAIN = re.compile(r"\.app/Contents/MacOS/Claude(?: -|$)")
  def stock_dir() -> Path:
      """The data folder of the normal app, the copy started with no
      ``--user-data-dir`` (Electron's ``app.getPath("userData")`` for
@@ -195,7 +195,7 @@ index 10f63f992dc637924320abd5ff1b619774a0d889..cc9a79c5a2aaa9d6405e19f8a05a992f
  
  
  def stock_account_uuid(stock: Path, *, strict: bool = False) -> str | None:
-@@ -224,10 +237,11 @@ def _start_stock() -> None:
+@@ -225,10 +238,11 @@ def _start_stock() -> None:
                  f"Could not read the variables to start Claude Desktop with: {e}"
              ) from e
          local = next((v for k, v in env.items() if k.upper() == "LOCALAPPDATA"), "")
@@ -247,7 +247,7 @@ index b4bfb36ec8cfdbefa3f1e799af23bbb25cda80d7..c20fe085768dbb0aa1ce95b69ee2b7db
          self, install: Path
      ):
 diff --git a/tests/test_desktop_manager.py b/tests/test_desktop_manager.py
-index e10ea2d022e854259178db3f00c4d5f7d2c21c2d..5d3d396b0a3c4103933024800790fb340c1863f0 100644
+index 11f2d7db177fd372fc9a58e0c199156866a41fc9..9302af0d791935da91d324dbd4058b86473ff0fe 100644
 --- a/tests/test_desktop_manager.py
 +++ b/tests/test_desktop_manager.py
 @@ -1440,7 +1440,7 @@ class TestStockWindow:

@@ -25,9 +25,12 @@ rest with the path quoted after the equals sign, and the main process is
 their parent, so one CIM query finds the copy from its helpers. The lock
 file upstream already reads says whether it runs at all: a lock that is
 held with nothing found to signal is reported as such by quit and
-restart, not as a closed window. This is what the earlier patch "tell on
-Windows whether the stock app is running" did; its lock check is
-upstream's `_lock_held` now.
+restart, not as a closed window. The same lock is asked once more after
+the processes were signalled and before "closed" is printed or the
+window is opened again: a listing that fails midway reads as nothing
+left running, and the lock still held says otherwise. This is what the
+earlier patch "tell on Windows whether the stock app is running" did;
+its lock check is upstream's `_lock_held` now.
 
 On Windows the stock data folder is the per-user install's. Without that
 install's launcher, what an earlier install left in %APPDATA% is no
@@ -154,7 +157,7 @@ index 258659e423184986b957b407ca28006091006cea..5d2bc8d4778e001c182cc174c7e5cb26
          )
          if blocked:
 diff --git a/src/claude_swap/desktop_manager.py b/src/claude_swap/desktop_manager.py
-index 2ec9f340d7639d6478a08de4bce68c3137b76d9e..10f63f992dc637924320abd5ff1b619774a0d889 100644
+index 2ec9f340d7639d6478a08de4bce68c3137b76d9e..82f4b56c99394fb6200e756a5273fdbdda3ae734 100644
 --- a/src/claude_swap/desktop_manager.py
 +++ b/src/claude_swap/desktop_manager.py
 @@ -27,12 +27,21 @@ The Code tab's environments are per account too, but live inside the data
@@ -188,7 +191,7 @@ index 2ec9f340d7639d6478a08de4bce68c3137b76d9e..10f63f992dc637924320abd5ff1b6197
  import sys
  import time
  import uuid
-@@ -49,8 +59,13 @@ from collections.abc import Callable
+@@ -49,8 +59,14 @@ from collections.abc import Callable
  from pathlib import Path
  from typing import TYPE_CHECKING
  
@@ -196,6 +199,7 @@ index 2ec9f340d7639d6478a08de4bce68c3137b76d9e..10f63f992dc637924320abd5ff1b6197
 -from claude_swap.chromium import USER_DATA_FLAG, quit_instance, wait_closed
 +from claude_swap import desktop, spawn
 +from claude_swap.chromium import (
++    QUIT_TIMEOUT_S,
 +    USER_DATA_FLAG,
 +    _windows_dir_pattern,
 +    quit_instance,
@@ -204,7 +208,7 @@ index 2ec9f340d7639d6478a08de4bce68c3137b76d9e..10f63f992dc637924320abd5ff1b6197
  from claude_swap.exceptions import (
      AccountNotFoundError,
      ConfigError,
-@@ -98,6 +113,19 @@ def stock_dir() -> Path:
+@@ -98,6 +114,19 @@ def stock_dir() -> Path:
      return home / "Library" / "Application Support" / "Claude"
  
  
@@ -224,7 +228,7 @@ index 2ec9f340d7639d6478a08de4bce68c3137b76d9e..10f63f992dc637924320abd5ff1b6197
  def stock_account_uuid(stock: Path, *, strict: bool = False) -> str | None:
      """The account the normal app last signed in as, from its
      ``config.json`` (``lastKnownAccountUuid``, the uuid cswap stores for an
-@@ -143,6 +171,87 @@ def stock_copy() -> list[int] | bool | None:
+@@ -143,6 +172,87 @@ def stock_copy() -> list[int] | bool | None:
      return None if rows is None else _stock_main_pids(rows)
  
  
@@ -312,7 +316,7 @@ index 2ec9f340d7639d6478a08de4bce68c3137b76d9e..10f63f992dc637924320abd5ff1b6197
  class DesktopManager:
      """What the Claude Desktop windows of accounts share, and closing and
      restarting them."""
-@@ -164,6 +273,51 @@ class DesktopManager:
+@@ -164,6 +274,64 @@ class DesktopManager:
          accounts = (self.switcher._get_sequence_data() or {}).get("accounts", {})
          return self.switcher._desktop_dir(accounts.get(str(number), {}))
  
@@ -340,6 +344,19 @@ index 2ec9f340d7639d6478a08de4bce68c3137b76d9e..10f63f992dc637924320abd5ff1b6197
 +            and desktop._lock_held(data_dir) is not False
 +        )
 +
++    def _released(self, data_dir: Path) -> bool:
++        """Has the normal app let go of ``data_dir`` on Windows, within the
++        time a close is given? Its lock file says whether it runs there,
++        and the process listing only finds what to signal: a listing that
++        fails reads as empty, which ``quit_instance`` and ``wait_closed``
++        take for nothing left running. Always True for any other folder."""
++        deadline = time.monotonic() + QUIT_TIMEOUT_S
++        while self._lock_held(data_dir):
++            if time.monotonic() >= deadline:
++                return False
++            time.sleep(0.2)
++        return True
++
 +    def _pids_of(self, data_dir: Path) -> Callable[[], list[int]] | None:
 +        """The lookup ``quit_instance`` and ``wait_closed`` need for the
 +        normal app; None for an account's own folder."""
@@ -364,7 +381,7 @@ index 2ec9f340d7639d6478a08de4bce68c3137b76d9e..10f63f992dc637924320abd5ff1b6197
      def _account_uuid(self, number: str) -> str:
          data = self.switcher._get_sequence_data() or {}
          return str(data.get("accounts", {}).get(number, {}).get("uuid", "") or "")
-@@ -196,13 +350,51 @@ class DesktopManager:
+@@ -196,13 +364,52 @@ class DesktopManager:
      def open_window(self, number: str) -> desktop.OpenResult:
          """Open the account's window, or bring it forward when it is open
          (``desktop.open_window``), sharing the normal app's state with it
@@ -413,11 +430,12 @@ index 2ec9f340d7639d6478a08de4bce68c3137b76d9e..10f63f992dc637924320abd5ff1b6197
 +            lock.release()
 +
 +    _NOT_FOUND = "open, but its processes were not found; quit it from its window"
++    _STILL_OPEN = "still open after it was asked to close; quit it from its window"
 +
      def quit(
          self, identifiers: list[str], all_accounts: bool = False,
          report: Callable[[str], None] = error,
-@@ -222,10 +414,13 @@ class DesktopManager:
+@@ -222,10 +429,17 @@ class DesktopManager:
              if target is None:
                  continue
              number, email = target
@@ -425,15 +443,20 @@ index 2ec9f340d7639d6478a08de4bce68c3137b76d9e..10f63f992dc637924320abd5ff1b6197
 +            data_dir = self.window_dir(number)
              seen.add(data_dir.name)
 -            if quit_instance(data_dir, platform=self.platform):
+-                print(f"  {number}. {email} {accent('closed')}")
 +            if quit_instance(data_dir, platform=self.platform, pids_of=self._pids_of(data_dir)):
-                 print(f"  {number}. {email} {accent('closed')}")
++                if self._released(data_dir):
++                    print(f"  {number}. {email} {accent('closed')}")
++                else:
++                    report(f"  {number}. {email}: {self._STILL_OPEN}")
++                    failed = True
 +            elif self._lock_held(data_dir):
 +                report(f"  {number}. {email}: {self._NOT_FOUND}")
 +                failed = True
              else:
                  print(f"  {number}. {email} {dimmed('not open')}")
          if all_accounts:
-@@ -267,14 +462,19 @@ class DesktopManager:
+@@ -267,14 +481,22 @@ class DesktopManager:
              if target is None:
                  continue
              number, email = target
@@ -444,7 +467,10 @@ index 2ec9f340d7639d6478a08de4bce68c3137b76d9e..10f63f992dc637924320abd5ff1b6197
 -                if not wait_closed(data_dir, platform=self.platform):
 +            pids_of = self._pids_of(data_dir)
 +            if quit_instance(data_dir, platform=self.platform, pids_of=pids_of):
-+                if not wait_closed(data_dir, platform=self.platform, pids_of=pids_of):
++                if not (
++                    wait_closed(data_dir, platform=self.platform, pids_of=pids_of)
++                    and self._released(data_dir)
++                ):
                      report(f"  {label}: its window is still closing; not reopened")
                      failed = True
                      continue
@@ -483,7 +509,7 @@ index f6c6989dda81916ea377369fb319317a863306e1..9f520734fd7499d9bd6f5d7a90fb8944
          """A POSIX lock goes when the process closes any descriptor of the
          file, so nothing between taking it and the write may open ``LOCK``."""
 diff --git a/tests/test_desktop_manager.py b/tests/test_desktop_manager.py
-index dcf5131f98be2bf188e6b75bb268d451c035e728..e10ea2d022e854259178db3f00c4d5f7d2c21c2d 100644
+index dcf5131f98be2bf188e6b75bb268d451c035e728..11f2d7db177fd372fc9a58e0c199156866a41fc9 100644
 --- a/tests/test_desktop_manager.py
 +++ b/tests/test_desktop_manager.py
 @@ -10,6 +10,7 @@ from __future__ import annotations
@@ -494,7 +520,7 @@ index dcf5131f98be2bf188e6b75bb268d451c035e728..e10ea2d022e854259178db3f00c4d5f7
  from pathlib import Path, PureWindowsPath
  from unittest.mock import MagicMock, patch
  
-@@ -1313,6 +1314,273 @@ class TestStock:
+@@ -1313,6 +1314,312 @@ class TestStock:
              assert manager._window_open(manager.data_dir("1")) is is_open
  
  
@@ -750,6 +776,45 @@ index dcf5131f98be2bf188e6b75bb268d451c035e728..e10ea2d022e854259178db3f00c4d5f7
 +            "  1. account1@example.com: open, but its processes were not found; "
 +            "quit it from its window"
 +        ] * 3
++
++    def test_on_windows_a_listing_that_fails_midway_is_not_a_closed_normal_app(
++        self, windows, signed_in, monkeypatch, capsys
++    ):
++        """The listing found the app, then failed, which reads as nothing
++        left running. The lock file still says it runs, so neither
++        "closed" nor a restart is right."""
++        monkeypatch.setattr(dm, "QUIT_TIMEOUT_S", 0)
++        monkeypatch.setattr(chromium, "_signal", lambda *a, **k: None)
++        monkeypatch.setattr(dm.time, "sleep", lambda s: None)
++        failures, opened = [], []
++        reopen = lambda n: opened.append(n) or 0  # noqa: E731
++        with patch.object(desktop, "_lock_held", return_value=True):
++            with patch.object(dm, "windows_stock_pids", side_effect=[[7, 8], []]):
++                assert windows.quit(["1"], report=failures.append) == 1
++            with patch.object(dm, "windows_stock_pids", side_effect=[[7, 8], [], []]):
++                assert windows.restart(["1"], reopen, report=failures.append) == 1
++        assert opened == []
++        assert failures == [
++            "  1. account1@example.com: still open after it was asked to close; "
++            "quit it from its window",
++            "  1. account1@example.com: its window is still closing; not reopened",
++        ]
++        assert "closed" not in _plain(capsys.readouterr().out)
++
++    def test_on_windows_the_normal_app_is_closed_once_its_lock_is_let_go(
++        self, windows, signed_in, monkeypatch, capsys
++    ):
++        monkeypatch.setattr(chromium, "_signal", lambda *a, **k: None)
++        monkeypatch.setattr(dm.time, "sleep", lambda s: None)
++        held = iter([True] * 5)
++        listed = iter([[7, 8]])
++        opened = []
++        with patch.object(desktop, "_lock_held", side_effect=lambda _: next(held, False)), \
++             patch.object(dm, "windows_stock_pids", side_effect=lambda _: next(listed, [])):
++            assert windows.restart(["1"], lambda n: opened.append(n) or 0) == 0
++        assert opened == ["1"]
++        assert next(held, None) is None
++        assert "closed" in _plain(capsys.readouterr().out)
 +
 +    def test_windows_finds_the_normal_app_by_its_helpers(self, tmp_path):
 +        stock = tmp_path / "it's" / "Claude"

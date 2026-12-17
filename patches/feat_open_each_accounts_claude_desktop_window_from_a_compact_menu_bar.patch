@@ -52,7 +52,7 @@ index 12da7ae88dd0e55cba844b06561aa9c8ec57d0ae..6a874929a85c6b6641fe87217c0a163d
  
  `cswap menubar` runs from a small wrapper app, `/Applications/claude-swap Menubar.app`, that it builds (and refreshes after upgrades) on every start. The wrapper gives it the bundle identifier `com.claude-swap.menubar`, which menu bar managers (Dimble, Ice, Bartender, SaneBar) need to list, hide and order the icon. If `/Applications` is not writable the bundle lands in the data directory with a one-line warning; there, the first time a manager hides anything the icon goes down with it. Set `CLAUDE_SWAP_NO_BUNDLE=1` to run in the plain interpreter instead.
 diff --git a/src/claude_swap/desktop_manager.py b/src/claude_swap/desktop_manager.py
-index cc9a79c5a2aaa9d6405e19f8a05a992f922a83dd..cc2f4330d9698ebfc9a2513c1f1d55e7accf6cbb 100644
+index 8da91ceb48d82776ba6a901534a7d83893b53d63..dcb34c61489fb121f7635037ef317e94676d5c13 100644
 --- a/src/claude_swap/desktop_manager.py
 +++ b/src/claude_swap/desktop_manager.py
 @@ -56,6 +56,7 @@ import sys
@@ -63,7 +63,7 @@ index cc9a79c5a2aaa9d6405e19f8a05a992f922a83dd..cc2f4330d9698ebfc9a2513c1f1d55e7
  from pathlib import Path
  from typing import TYPE_CHECKING
  
-@@ -68,6 +69,7 @@ from claude_swap.chromium import (
+@@ -69,6 +70,7 @@ from claude_swap.chromium import (
  )
  from claude_swap.exceptions import (
      AccountNotFoundError,
@@ -71,7 +71,7 @@ index cc9a79c5a2aaa9d6405e19f8a05a992f922a83dd..cc2f4330d9698ebfc9a2513c1f1d55e7
      ConfigError,
      LockError,
      SessionError,
-@@ -80,6 +82,7 @@ from claude_swap.fsutil import (
+@@ -81,6 +83,7 @@ from claude_swap.fsutil import (
      make_dir_link,
      remove_link,
  )
@@ -79,7 +79,7 @@ index cc9a79c5a2aaa9d6405e19f8a05a992f922a83dd..cc2f4330d9698ebfc9a2513c1f1d55e7
  from claude_swap.printer import accent, dimmed, error
  from claude_swap.session import QUARANTINE_DIRNAME
  
-@@ -266,6 +269,17 @@ def _start_stock() -> None:
+@@ -267,6 +270,17 @@ def _start_stock() -> None:
          )
  
  
@@ -97,7 +97,7 @@ index cc9a79c5a2aaa9d6405e19f8a05a992f922a83dd..cc2f4330d9698ebfc9a2513c1f1d55e7
  class DesktopManager:
      """What the Claude Desktop windows of accounts share, and closing and
      restarting them."""
-@@ -332,6 +346,40 @@ class DesktopManager:
+@@ -346,6 +360,40 @@ class DesktopManager:
              )
          return rows
  
@@ -138,7 +138,7 @@ index cc9a79c5a2aaa9d6405e19f8a05a992f922a83dd..cc2f4330d9698ebfc9a2513c1f1d55e7
      def _account_uuid(self, number: str) -> str:
          data = self.switcher._get_sequence_data() or {}
          return str(data.get("accounts", {}).get(number, {}).get("uuid", "") or "")
-@@ -374,6 +422,35 @@ class DesktopManager:
+@@ -388,6 +436,35 @@ class DesktopManager:
              prepared=SHARED_STATE_ITEMS,
          )
  
@@ -174,7 +174,7 @@ index cc9a79c5a2aaa9d6405e19f8a05a992f922a83dd..cc2f4330d9698ebfc9a2513c1f1d55e7
      def _open_stock(self) -> desktop.OpenResult:
          """Start the normal app, or bring it forward when it is open, under
          the lock that orders starts. Its data folder is the one the others
-@@ -696,6 +773,25 @@ class DesktopManager:
+@@ -718,6 +795,25 @@ class DesktopManager:
              print(dimmed(f"  not syncing Code tab sessions: {exc}"))
          return changes
  
@@ -682,10 +682,10 @@ index 5c9a6c3188953f72ee8c563ef79fe2bcbd6a0394..8ba03a137be7e81d0688196b1aaa0555
              def cb(_sender):
                  self.settings.title_pct = mode
 diff --git a/tests/test_desktop_manager.py b/tests/test_desktop_manager.py
-index 5d3d396b0a3c4103933024800790fb340c1863f0..0af3917d517458cbb1c2dac5af4a1b5dad1a595c 100644
+index 9302af0d791935da91d324dbd4058b86473ff0fe..fcc31295c833e60b4026d55c31a5ed0bf3ac6ca0 100644
 --- a/tests/test_desktop_manager.py
 +++ b/tests/test_desktop_manager.py
-@@ -1633,6 +1633,104 @@ class TestStockWindow:
+@@ -1672,6 +1672,104 @@ class TestStockWindow:
              assert dm.windows_stock_pids(stock) == []
  
  
