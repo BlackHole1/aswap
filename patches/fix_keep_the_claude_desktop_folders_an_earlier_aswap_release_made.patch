@@ -41,17 +41,21 @@ table as it still is). An owner is the name upstream gives the
 account's folder, made of its email and organisation and of no slot
 number. A recorded folder is that account's in whatever slot, and no
 other account's. A record that cannot be written stops the swap or
-move; one that cannot be read leaves the slot number to decide.
+move. One that is there and cannot be read stops more: after a swap the
+slot numbers say the other account, so none of these folders is opened
+or deleted and no slot number is changed until the file reads again or
+is deleted, which the refusal says. An account with no such folder is
+not asked about the record.
 
 diff --git a/docs/desktop.md b/docs/desktop.md
-index 8fdf970e23dc6b16f12a5f2c3d5c181d6a3ff207..86af12b1665fb71ae2a2493ea7123510351049b9 100644
+index 8fdf970e23dc6b16f12a5f2c3d5c181d6a3ff207..21a81192c4230b0dd9296c214cf49da3abba196e 100644
 --- a/docs/desktop.md
 +++ b/docs/desktop.md
 @@ -87,6 +87,8 @@ It is a replacement, not a merge. The target's windows must be closed, and so mu
  
  Each account's window has a folder in `desktop/` under the [backup directory](../README.md#data-locations), named after the account's email. It holds that window's sign-in, its list of conversations and the Claude Code the app downloads for its Code tab, which makes it several hundred megabytes.
  
-+A window first opened with an earlier aswap release keeps the folder that release made, named after the account's slot number and email (`2-you_example.com`). cswap uses it where it is and never moves it: the app records the folder's own path inside it. `cswap desktop` lists it as that account's window, and it is deleted the same ways. The folder stays that account's when `cswap swap` or `cswap move` gives the account another slot number: before the numbers change, cswap writes down which account each of these folders belongs to, in `.legacy-folders.json` beside them.
++A window first opened with an earlier aswap release keeps the folder that release made, named after the account's slot number and email (`2-you_example.com`). cswap uses it where it is and never moves it: the app records the folder's own path inside it. `cswap desktop` lists it as that account's window, and it is deleted the same ways. The folder stays that account's when `cswap swap` or `cswap move` gives the account another slot number: before the numbers change, cswap writes down which account each of these folders belongs to, in `.legacy-folders.json` beside them. When that file is there and cannot be read, cswap opens and deletes none of these folders and changes no slot number, and says so.
 +
  The folder is deleted with its account by `cswap remove`, which names it before asking, by `cswap desktop N --delete`, and with everything else by `cswap purge`. All three refuse while the window is open: quit that window first, with `cswap desktop --quit N`. On Windows a closed window still counts as open until you [quit the app](#on-windows). A window you open while `cswap purge` is deleting waits, and is then not started. `cswap swap` and `cswap move` leave the folder with its account.
  
@@ -70,7 +74,7 @@ index 68d3096a4e45801153318062230e3818aeaa2bd4..b6d28871a3f5ab43191ae704441b1d71
  
          if args.delete:
 diff --git a/src/claude_swap/desktop_manager.py b/src/claude_swap/desktop_manager.py
-index cc2f4330d9698ebfc9a2513c1f1d55e7accf6cbb..3777ae6e4114643da812eab671a65a6517ea0f2c 100644
+index cc2f4330d9698ebfc9a2513c1f1d55e7accf6cbb..f360f674cad74699aacf2829da99d970cee79d4d 100644
 --- a/src/claude_swap/desktop_manager.py
 +++ b/src/claude_swap/desktop_manager.py
 @@ -38,7 +38,7 @@ app.
@@ -92,7 +96,7 @@ index cc2f4330d9698ebfc9a2513c1f1d55e7accf6cbb..3777ae6e4114643da812eab671a65a65
  SHARED_STATE_ITEMS: tuple[str, ...] = (
      SESSION_INDEX,
      "local-agent-mode-sessions",
-@@ -142,6 +145,114 @@ def stock_installed() -> bool:
+@@ -142,6 +145,141 @@ def stock_installed() -> bool:
      )
  
  
@@ -107,17 +111,40 @@ index cc2f4330d9698ebfc9a2513c1f1d55e7accf6cbb..3777ae6e4114643da812eab671a65a65
 +
 +def _legacy_owners(root: Path) -> dict[str, str]:
 +    """Folder name to owner (``_owner``) as ``pin_legacy_dirs`` recorded
-+    them; empty without a record or with one that cannot be read."""
++    them; empty without a record.
++
++    Raises:
++        SessionError: the record is there and cannot be read or is not what
++            ``pin_legacy_dirs`` writes. Which account a folder belongs to
++            is then not known: after a swap the slot number in its name
++            says the other account.
++    """
++    path = root / LEGACY_OWNERS
 +    try:
-+        data = json.loads((root / LEGACY_OWNERS).read_text(encoding="utf-8"))
-+    except (OSError, ValueError):
++        text = path.read_text(encoding="utf-8")
++    except (FileNotFoundError, NotADirectoryError):
 +        return {}
-+    if not isinstance(data, dict):
-+        return {}
-+    return {
-+        name: owner for name, owner in data.items()
-+        if isinstance(name, str) and isinstance(owner, str)
-+    }
++    except (OSError, ValueError) as exc:
++        raise SessionError(_unreadable_record(path, exc)) from exc
++    try:
++        data = json.loads(text)
++    except ValueError as exc:
++        raise SessionError(_unreadable_record(path, exc)) from exc
++    if not isinstance(data, dict) or not all(
++        isinstance(owner, str) for owner in data.values()
++    ):
++        raise SessionError(_unreadable_record(path, "not a record of folder owners"))
++    return data
++
++
++def _unreadable_record(path: Path, why: object) -> str:
++    return (
++        f"Could not read {path} ({why}). It says which account each Claude "
++        "Desktop folder made by an earlier aswap release belongs to, so "
++        "until it reads again none of those folders is opened or deleted "
++        "and no slot number is changed. Restore the file, or delete it to "
++        "go by the slot number in each folder's name."
++    )
 +
 +
 +def legacy_dir(backup_dir: Path, account: dict, accounts: dict) -> Path | None:
@@ -137,6 +164,10 @@ index cc2f4330d9698ebfc9a2513c1f1d55e7accf6cbb..3777ae6e4114643da812eab671a65a65
 +    that was removed and added again has another number, so the one folder
 +    with this email's slug is taken too, when no other account's email
 +    reads the same.
++
++    Raises:
++        SessionError: a folder with this email's slug is there and the
++            record of owners cannot be read (``_legacy_owners``).
 +    """
 +    from claude_swap.session import slugify_email
 +
@@ -146,34 +177,32 @@ index cc2f4330d9698ebfc9a2513c1f1d55e7accf6cbb..3777ae6e4114643da812eab671a65a65
 +    slug = slugify_email(email)
 +    org = account.get("organizationUuid", "") or ""
 +    root = desktop.desktop_root(backup_dir)
++    name = re.compile(rf"\d+-{re.escape(slug)}")
++    try:
++        found = sorted(
++            d for d in root.iterdir()
++            if name.fullmatch(d.name) and d.is_dir() and not is_link(d)
++        )
++    except OSError:
++        return None
++    if not found:
++        return None
 +    owners = _legacy_owners(root)
-+
-+    def real(path: Path) -> bool:
-+        return path.is_dir() and not is_link(path)
-+
 +    mine = _owner(account)
-+    for name in sorted(name for name, owner in owners.items() if owner == mine):
-+        if real(root / name):
-+            return root / name
-+
-+    def free(path: Path) -> bool:
-+        return path.name not in owners and real(path)
-+
++    for folder in found:
++        if owners.get(folder.name) == mine:
++            return folder
++    free = [d for d in found if d.name not in owners]
 +    for number, record in accounts.items():
 +        same = record is account or (
 +            record.get("email", "") == email
 +            and (record.get("organizationUuid", "") or "") == org
 +        )
-+        if same and free(root / f"{number}-{slug}"):
++        if same and root / f"{number}-{slug}" in free:
 +            return root / f"{number}-{slug}"
 +    if sum(slugify_email(r.get("email", "")) == slug for r in accounts.values()) > 1:
 +        return None
-+    name = re.compile(rf"\d+-{re.escape(slug)}")
-+    try:
-+        found = [d for d in root.iterdir() if name.fullmatch(d.name) and free(d)]
-+    except OSError:
-+        return None
-+    return found[0] if len(found) == 1 else None
++    return free[0] if len(free) == 1 else None
 +
 +
 +def pin_legacy_dirs(backup_dir: Path, accounts: dict) -> None:
@@ -186,7 +215,9 @@ index cc2f4330d9698ebfc9a2513c1f1d55e7accf6cbb..3777ae6e4114643da812eab671a65a65
 +    it; the folder is not renamed, so once the numbers change the name
 +    alone would hand it to whichever account now sits in that slot. A
 +    folder already recorded keeps its owner, and one that is gone leaves
-+    the record. Raises OSError when the record cannot be written.
++    the record. Raises OSError when the record cannot be written, and
++    SessionError when one that is there cannot be read: it is not
++    written over.
 +    """
 +    root = desktop.desktop_root(backup_dir)
 +    owners = _legacy_owners(root)
@@ -207,7 +238,7 @@ index cc2f4330d9698ebfc9a2513c1f1d55e7accf6cbb..3777ae6e4114643da812eab671a65a65
  def stock_account_uuid(stock: Path, *, strict: bool = False) -> str | None:
      """The account the normal app last signed in as, from its
      ``config.json`` (``lastKnownAccountUuid``, the uuid cswap stores for an
-@@ -297,7 +408,9 @@ class DesktopManager:
+@@ -297,7 +435,9 @@ class DesktopManager:
          return [str(number) for number in data.get("sequence", [])]
  
      def data_dir(self, number: str) -> Path:
@@ -219,7 +250,7 @@ index cc2f4330d9698ebfc9a2513c1f1d55e7accf6cbb..3777ae6e4114643da812eab671a65a65
          return self.switcher._desktop_dir(accounts.get(str(number), {}))
  
 diff --git a/src/claude_swap/switcher.py b/src/claude_swap/switcher.py
-index 8c19940f3f0e78748a08dbd9c3daa1aa7d5e0370..200ef9dc90bcea18154ab3a8fd9d8b3097455375 100644
+index 8c19940f3f0e78748a08dbd9c3daa1aa7d5e0370..d233b1214df96198eac7e549c14d64e3c0fa943a 100644
 --- a/src/claude_swap/switcher.py
 +++ b/src/claude_swap/switcher.py
 @@ -1309,6 +1309,7 @@ class ClaudeAccountSwitcher:
@@ -238,7 +269,7 @@ index 8c19940f3f0e78748a08dbd9c3daa1aa7d5e0370..200ef9dc90bcea18154ab3a8fd9d8b30
          # The app profile goes first: it holds a login of its own, so one
          # that fails to delete must leave the account in place to retry.
          chrome.delete_profile(account_num, email)
-@@ -5778,16 +5780,51 @@ class ClaudeAccountSwitcher:
+@@ -5778,16 +5780,52 @@ class ClaudeAccountSwitcher:
  
          self._prune_mappings(email, account_info.get("organizationUuid", ""))
  
@@ -251,9 +282,10 @@ index 8c19940f3f0e78748a08dbd9c3daa1aa7d5e0370..200ef9dc90bcea18154ab3a8fd9d8b30
 +        name and are not renamed.
 +
 +        Raises:
-+            SessionError: the record could not be written. The slot numbers
-+                must then stay as they are, or an account would open the
-+                folder of another.
++            SessionError: the record could not be written, or one that is
++                there could not be read. The slot numbers must then stay
++                as they are, or an account would open the folder of
++                another.
 +        """
 +        from claude_swap.desktop_manager import pin_legacy_dirs
 +
@@ -292,8 +324,20 @@ index 8c19940f3f0e78748a08dbd9c3daa1aa7d5e0370..200ef9dc90bcea18154ab3a8fd9d8b30
  
      def desktop_removal_note(self, account_num: str) -> str | None:
          """The sentence a confirmation shows before an account is removed,
+@@ -5798,7 +5836,10 @@ class ClaudeAccountSwitcher:
+         account = data.get("accounts", {}).get(str(account_num))
+         if not account:
+             return None
+-        folder = self._desktop_dir(account)
++        try:
++            folder = self._desktop_dir(account)
++        except SessionError:
++            return None  # the removal says why it does not go ahead
+         if not folder.exists():
+             return None
+         size_mb = desktop.folder_size(folder) / 1_000_000
 diff --git a/tests/test_desktop_manager.py b/tests/test_desktop_manager.py
-index 0af3917d517458cbb1c2dac5af4a1b5dad1a595c..8ade9c7d81c8a6df3f58f9589df89105d959c6da 100644
+index 0af3917d517458cbb1c2dac5af4a1b5dad1a595c..3da137f4343c4eddb6335693e9fbd01496de37f5 100644
 --- a/tests/test_desktop_manager.py
 +++ b/tests/test_desktop_manager.py
 @@ -20,7 +20,7 @@ from claude_swap import chromium, cli, desktop, desktop_index
@@ -305,7 +349,7 @@ index 0af3917d517458cbb1c2dac5af4a1b5dad1a595c..8ade9c7d81c8a6df3f58f9589df89105
  from claude_swap.models import Platform
  from claude_swap.settings import (
      load_desktop_settings,
-@@ -1731,6 +1731,235 @@ class TestMenuBar:
+@@ -1731,6 +1731,268 @@ class TestMenuBar:
          assert "did not use the folder" in said[0]
  
  
@@ -459,11 +503,44 @@ index 0af3917d517458cbb1c2dac5af4a1b5dad1a595c..8ade9c7d81c8a6df3f58f9589df89105
 +        switcher.swap_accounts("1", "2")
 +        assert not (desktop.desktop_root(switcher.backup_dir) / dm.LEGACY_OWNERS).exists()
 +
-+    def test_a_record_that_cannot_be_read_falls_back_to_the_slot_number(
++    @pytest.mark.parametrize("text", ["not json", "[]", '{"1-shared_example.com": 1}'])
++    def test_a_record_that_cannot_be_read_after_a_swap_stops_everything(
++        self, manager, switcher, text
++    ):
++        """After a swap the slot numbers in the names say the other
++        account, so without the record no folder is opened or deleted and
++        no slot number changes."""
++        one, two = self._siblings(switcher)
++        switcher.swap_accounts("1", "2")
++        record = one.parent / dm.LEGACY_OWNERS
++        record.write_text(text)
++        for number in "12":
++            with pytest.raises(SessionError, match=re.escape(str(record))):
++                manager.data_dir(number)
++        with pytest.raises(SessionError, match="Could not read"):
++            manager.open_window("1")
++        with patch.object(switcher, "_ensure_no_live_session"):
++            with pytest.raises(SessionError, match="Could not read"):
++                switcher.remove_account("1", assume_yes=True)
++        with pytest.raises(SessionError, match="Could not read"):
++            switcher.swap_accounts("1", "2")
++        assert one.is_dir() and two.is_dir()
++        assert record.read_text() == text
++        accounts = switcher._get_sequence_data()["accounts"]
++        assert accounts["1"]["organizationUuid"] == "org-b"
++        assert switcher.desktop_removal_note("1") is None
++
++    def test_a_record_that_cannot_be_read_leaves_other_accounts_alone(
 +        self, manager, switcher
 +    ):
++        """Only an account with a folder from the earlier release needs
++        the record."""
 +        legacy = self._legacy(switcher)
 +        (legacy.parent / dm.LEGACY_OWNERS).write_text("not json")
++        assert manager.data_dir("1") == self._named(switcher, "1")
++        with pytest.raises(SessionError, match="delete it to go by the slot number"):
++            manager.data_dir("2")
++        (legacy.parent / dm.LEGACY_OWNERS).unlink()
 +        assert manager.data_dir("2") == legacy
 +
 +    def test_the_list_shows_it_as_the_accounts_window_and_not_a_stray(
