@@ -43,19 +43,21 @@ number. A recorded folder is that account's in whatever slot, and no
 other account's. A record that cannot be written stops the swap or
 move. One that is there and cannot be read stops more: after a swap the
 slot numbers say the other account, so none of these folders is opened
-or deleted and no slot number is changed until the file reads again or
-is deleted, which the refusal says. An account with no such folder is
-not asked about the record.
+or deleted and no slot number is changed until the file reads again.
+The refusal says how to write it again, with the entry the account
+needs and the folders it may name, and that deleting it is safe only
+when no two accounts share an email, since the slot numbers decide
+then. An account with no such folder is not asked about the record.
 
 diff --git a/docs/desktop.md b/docs/desktop.md
-index 8fdf970e23dc6b16f12a5f2c3d5c181d6a3ff207..21a81192c4230b0dd9296c214cf49da3abba196e 100644
+index 8fdf970e23dc6b16f12a5f2c3d5c181d6a3ff207..ed978bf3e9b242a6b89c899755e48708e3ef0c03 100644
 --- a/docs/desktop.md
 +++ b/docs/desktop.md
 @@ -87,6 +87,8 @@ It is a replacement, not a merge. The target's windows must be closed, and so mu
  
  Each account's window has a folder in `desktop/` under the [backup directory](../README.md#data-locations), named after the account's email. It holds that window's sign-in, its list of conversations and the Claude Code the app downloads for its Code tab, which makes it several hundred megabytes.
  
-+A window first opened with an earlier aswap release keeps the folder that release made, named after the account's slot number and email (`2-you_example.com`). cswap uses it where it is and never moves it: the app records the folder's own path inside it. `cswap desktop` lists it as that account's window, and it is deleted the same ways. The folder stays that account's when `cswap swap` or `cswap move` gives the account another slot number: before the numbers change, cswap writes down which account each of these folders belongs to, in `.legacy-folders.json` beside them. When that file is there and cannot be read, cswap opens and deletes none of these folders and changes no slot number, and says so.
++A window first opened with an earlier aswap release keeps the folder that release made, named after the account's slot number and email (`2-you_example.com`). cswap uses it where it is and never moves it: the app records the folder's own path inside it. `cswap desktop` lists it as that account's window, and it is deleted the same ways. The folder stays that account's when `cswap swap` or `cswap move` gives the account another slot number: before the numbers change, cswap writes down which account each of these folders belongs to, in `.legacy-folders.json` beside them. When that file is there and cannot be read, cswap opens and deletes none of these folders and changes no slot number, and says how to write the file again. Deleting it instead is safe only when no two accounts share an email: cswap then goes by the slot number in each folder's name.
 +
  The folder is deleted with its account by `cswap remove`, which names it before asking, by `cswap desktop N --delete`, and with everything else by `cswap purge`. All three refuse while the window is open: quit that window first, with `cswap desktop --quit N`. On Windows a closed window still counts as open until you [quit the app](#on-windows). A window you open while `cswap purge` is deleting waits, and is then not started. `cswap swap` and `cswap move` leave the folder with its account.
  
@@ -74,7 +76,7 @@ index 68d3096a4e45801153318062230e3818aeaa2bd4..b6d28871a3f5ab43191ae704441b1d71
  
          if args.delete:
 diff --git a/src/claude_swap/desktop_manager.py b/src/claude_swap/desktop_manager.py
-index cc2f4330d9698ebfc9a2513c1f1d55e7accf6cbb..f360f674cad74699aacf2829da99d970cee79d4d 100644
+index cc2f4330d9698ebfc9a2513c1f1d55e7accf6cbb..81bcac8b545c6ed92fbf90d6c6824f0b34849a9b 100644
 --- a/src/claude_swap/desktop_manager.py
 +++ b/src/claude_swap/desktop_manager.py
 @@ -38,7 +38,7 @@ app.
@@ -96,7 +98,7 @@ index cc2f4330d9698ebfc9a2513c1f1d55e7accf6cbb..f360f674cad74699aacf2829da99d970
  SHARED_STATE_ITEMS: tuple[str, ...] = (
      SESSION_INDEX,
      "local-agent-mode-sessions",
-@@ -142,6 +145,141 @@ def stock_installed() -> bool:
+@@ -142,6 +145,160 @@ def stock_installed() -> bool:
      )
  
  
@@ -109,7 +111,7 @@ index cc2f4330d9698ebfc9a2513c1f1d55e7accf6cbb..f360f674cad74699aacf2829da99d970
 +    )
 +
 +
-+def _legacy_owners(root: Path) -> dict[str, str]:
++def _legacy_owners(root: Path, whose: str = "") -> dict[str, str]:
 +    """Folder name to owner (``_owner``) as ``pin_legacy_dirs`` recorded
 +    them; empty without a record.
 +
@@ -117,7 +119,8 @@ index cc2f4330d9698ebfc9a2513c1f1d55e7accf6cbb..f360f674cad74699aacf2829da99d970
 +        SessionError: the record is there and cannot be read or is not what
 +            ``pin_legacy_dirs`` writes. Which account a folder belongs to
 +            is then not known: after a swap the slot number in its name
-+            says the other account.
++            says the other account. ``whose`` is a sentence the refusal
++            adds on the entry the caller was after.
 +    """
 +    path = root / LEGACY_OWNERS
 +    try:
@@ -125,25 +128,37 @@ index cc2f4330d9698ebfc9a2513c1f1d55e7accf6cbb..f360f674cad74699aacf2829da99d970
 +    except (FileNotFoundError, NotADirectoryError):
 +        return {}
 +    except (OSError, ValueError) as exc:
-+        raise SessionError(_unreadable_record(path, exc)) from exc
++        raise SessionError(_unreadable_record(path, exc, whose)) from exc
 +    try:
 +        data = json.loads(text)
 +    except ValueError as exc:
-+        raise SessionError(_unreadable_record(path, exc)) from exc
++        raise SessionError(_unreadable_record(path, exc, whose)) from exc
 +    if not isinstance(data, dict) or not all(
 +        isinstance(owner, str) for owner in data.values()
 +    ):
-+        raise SessionError(_unreadable_record(path, "not a record of folder owners"))
++        raise SessionError(
++            _unreadable_record(path, "not a record of folder owners", whose)
++        )
 +    return data
 +
 +
-+def _unreadable_record(path: Path, why: object) -> str:
++def _unreadable_record(path: Path, why: object, whose: str) -> str:
++    """The refusal for a record that cannot be read. It says how to write
++    the record again and does not offer deleting it as a way out of equal
++    worth: with no record the slot number in a folder's name decides, and
++    for accounts that share an email that is the other account's once the
++    two changed slots."""
 +    return (
 +        f"Could not read {path} ({why}). It says which account each Claude "
 +        "Desktop folder made by an earlier aswap release belongs to, so "
 +        "until it reads again none of those folders is opened or deleted "
-+        "and no slot number is changed. Restore the file, or delete it to "
-+        "go by the slot number in each folder's name."
++        "and no slot number is changed. Restore the file, or write it "
++        "again: one JSON object that gives, for the name of each of those "
++        "folders, the name its account's folder has under the current "
++        f"naming.{whose} Deleting the file is safe only when no two "
++        "accounts share an email: cswap then goes by the slot number in "
++        "each folder's name, which after a swap or move is the other "
++        "account's."
 +    )
 +
 +
@@ -187,8 +202,14 @@ index cc2f4330d9698ebfc9a2513c1f1d55e7accf6cbb..f360f674cad74699aacf2829da99d970
 +        return None
 +    if not found:
 +        return None
-+    owners = _legacy_owners(root)
 +    mine = _owner(account)
++    org_name = account.get("organizationName", "") or ""
++    owners = _legacy_owners(
++        root,
++        f' For {email}{f" ({org_name})" if org_name else ""} that name is '
++        f'"{mine}", and its folder is among: '
++        f'{", ".join(d.name for d in found)}.',
++    )
 +    for folder in found:
 +        if owners.get(folder.name) == mine:
 +            return folder
@@ -238,7 +259,7 @@ index cc2f4330d9698ebfc9a2513c1f1d55e7accf6cbb..f360f674cad74699aacf2829da99d970
  def stock_account_uuid(stock: Path, *, strict: bool = False) -> str | None:
      """The account the normal app last signed in as, from its
      ``config.json`` (``lastKnownAccountUuid``, the uuid cswap stores for an
-@@ -297,7 +435,9 @@ class DesktopManager:
+@@ -297,7 +454,9 @@ class DesktopManager:
          return [str(number) for number in data.get("sequence", [])]
  
      def data_dir(self, number: str) -> Path:
@@ -337,7 +358,7 @@ index 8c19940f3f0e78748a08dbd9c3daa1aa7d5e0370..d233b1214df96198eac7e549c14d64e3
              return None
          size_mb = desktop.folder_size(folder) / 1_000_000
 diff --git a/tests/test_desktop_manager.py b/tests/test_desktop_manager.py
-index 0af3917d517458cbb1c2dac5af4a1b5dad1a595c..3da137f4343c4eddb6335693e9fbd01496de37f5 100644
+index 0af3917d517458cbb1c2dac5af4a1b5dad1a595c..b740b645673f0cef2eb7f817eaad69d631e78cba 100644
 --- a/tests/test_desktop_manager.py
 +++ b/tests/test_desktop_manager.py
 @@ -20,7 +20,7 @@ from claude_swap import chromium, cli, desktop, desktop_index
@@ -349,7 +370,7 @@ index 0af3917d517458cbb1c2dac5af4a1b5dad1a595c..3da137f4343c4eddb6335693e9fbd014
  from claude_swap.models import Platform
  from claude_swap.settings import (
      load_desktop_settings,
-@@ -1731,6 +1731,268 @@ class TestMenuBar:
+@@ -1731,6 +1731,304 @@ class TestMenuBar:
          assert "did not use the folder" in said[0]
  
  
@@ -530,6 +551,39 @@ index 0af3917d517458cbb1c2dac5af4a1b5dad1a595c..3da137f4343c4eddb6335693e9fbd014
 +        assert accounts["1"]["organizationUuid"] == "org-b"
 +        assert switcher.desktop_removal_note("1") is None
 +
++    def test_a_record_written_again_from_what_the_refusal_says_recovers_a_swap(
++        self, manager, switcher
++    ):
++        """The refusal names what each entry must say, so the record can be
++        put back without going by the slot numbers, which after the swap
++        name the other account."""
++        one, two = self._siblings(switcher)
++        switcher.swap_accounts("1", "2")
++        record = one.parent / dm.LEGACY_OWNERS
++        record.write_text("not json")
++        names = {}
++        for number, org in (("2", "org-a"), ("1", "org-b")):
++            with pytest.raises(SessionError) as refusal:
++                manager.data_dir(number)
++            said = str(refusal.value)
++            names[org] = desktop.profile_name("shared@example.com", org)
++            assert f'For shared@example.com ({org}) that name is "{names[org]}"' in said
++            assert f"among: {one.name}, {two.name}." in said
++        record.write_text(json.dumps({one.name: names["org-a"], two.name: names["org-b"]}))
++        assert self._folders(switcher) == {"org-a": one, "org-b": two}
++        switcher.swap_accounts("1", "2")
++        assert self._folders(switcher) == {"org-a": one, "org-b": two}
++
++    def test_deleting_the_record_after_a_swap_is_what_the_refusal_warns_of(
++        self, manager, switcher
++    ):
++        """With no record the slot number decides, which is why the refusal
++        does not send accounts that share an email there."""
++        one, two = self._siblings(switcher)
++        switcher.swap_accounts("1", "2")
++        (one.parent / dm.LEGACY_OWNERS).unlink()
++        assert self._folders(switcher) == {"org-a": two, "org-b": one}
++
 +    def test_a_record_that_cannot_be_read_leaves_other_accounts_alone(
 +        self, manager, switcher
 +    ):
@@ -538,8 +592,11 @@ index 0af3917d517458cbb1c2dac5af4a1b5dad1a595c..3da137f4343c4eddb6335693e9fbd014
 +        legacy = self._legacy(switcher)
 +        (legacy.parent / dm.LEGACY_OWNERS).write_text("not json")
 +        assert manager.data_dir("1") == self._named(switcher, "1")
-+        with pytest.raises(SessionError, match="delete it to go by the slot number"):
++        with pytest.raises(SessionError, match="write it again") as refusal:
 +            manager.data_dir("2")
++        said = str(refusal.value)
++        assert f'"{self._named(switcher).name}"' in said and legacy.name in said
++        assert "safe only when no two accounts share an email" in said
 +        (legacy.parent / dm.LEGACY_OWNERS).unlink()
 +        assert manager.data_dir("2") == legacy
 +
